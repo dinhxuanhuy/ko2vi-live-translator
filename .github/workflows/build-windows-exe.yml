@@ -16,6 +16,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup MSVC x64 for per-window audio capture helper
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile proc_loopback.exe (WASAPI Process Loopback)
+        shell: cmd
+        run: |
+          cl /nologo /O2 /EHsc /MT native\proc_loopback.cpp /Fe:proc_loopback.exe ole32.lib mmdevapi.lib
+          proc_loopback.exe --check
+
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
         with:
@@ -31,7 +42,13 @@ jobs:
         run: |
           pyinstaller --clean --noconfirm ko2vi.spec
 
-      - name: Package Portable ZIP (lightweight ~110MB, auto-downloads AI models on first run)
+      - name: Bundle proc_loopback.exe alongside KO2VI_Translator.exe
+        shell: pwsh
+        run: |
+          Copy-Item -Force proc_loopback.exe dist\KO2VI_Translator\proc_loopback.exe
+          Get-Item dist\KO2VI_Translator\proc_loopback.exe | Select-Object Name, @{N='KB';E={[math]::Round($_.Length/1KB,1)}}
+
+      - name: Package Portable ZIP (lightweight, auto-downloads AI models on first run)
         shell: pwsh
         run: |
           Compress-Archive -Path dist\KO2VI_Translator\* -DestinationPath KO2VI_Translator_Windows_Portable.zip -Force

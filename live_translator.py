@@ -23,10 +23,215 @@ from engine import (
     Ko2ViRealtimeEngine,
     SileroOnnxVAD,
     default_model_paths,
+    get_app_dir,
     resample_to_16k,
     soft_auto_gain,
     split_vad_sov,
 )
+
+
+def find_proc_loopback_exe() -> Optional[str]:
+    """Tìm proc_loopback.exe cạnh app hoặc trong _internal (PyInstaller)."""
+    app_dir = get_app_dir()
+    cands = [
+        os.path.join(app_dir, "proc_loopback.exe"),
+        os.path.join(app_dir, "_internal", "proc_loopback.exe"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "proc_loopback.exe"),
+    ]
+    for p in cands:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def list_audio_windows() -> List[Tuple[int, str, str]]:
+    """
+    Liệt kê các cửa sổ ứng dụng đang mở trên Windows (dùng thuần ctypes, 0 thư viện ngoài).
+    Trả về: [(pid, exe_name, window_title), ...], ưu tiên trình duyệt / trình phát video lên đầu.
+    """
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+    my_pid = os.getpid()
+    IGNORE_EXE = {
+        "explorer.exe", "shellexperiencehost.exe", "searchhost.exe",
+        "textinputhost.exe", "systemsettings.exe", "applicationframehost.exe",
+        "nvidia overlay.exe", "lockapp.exe", "startmenuexperiencehost.exe",
+    }
+    MEDIA_PRIORITY = (
+        "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe",
+        "coccoc.exe", "browser.exe", "vlc.exe", "potplayermini64.exe",
+        "potplayermini.exe", "mpc-hc64.exe", "mpv.exe", "twitch.exe",
+    )
+
+    def get_exe_name(pid: int) -> str:
+        h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            size = wintypes.DWORD(512)
+            if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return os.path.basename(buf.value)
+            return ""
+        finally:
+            kernel32.CloseHandle(h)
+
+    def resolve_uwp_child_pid(hwnd: int, parent_pid: int) -> int:
+        found_pid = [parent_pid]
+        ChildProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(ch_hwnd, _lp):
+            cpid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(ch_hwnd, ctypes.byref(cpid))
+            if cpid.value and cpid.value != parent_pid:
+                found_pid[0] = cpid.value
+                return False
+            return True
+
+        user32.EnumChildWindows(hwnd, ChildProc(_cb), 0)
+        return found_pid[0]
+
+    seen_pids = set()
+    results: List[Tuple[int, str, str]] = []
+    EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _enum_cb(hwnd, _lp):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if not title or title == "Program Manager":
+            return True
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        p = int(pid.value)
+        if p == 0 or p == my_pid:
+            return True
+        exe = get_exe_name(p)
+        if exe.lower() == "applicationframehost.exe":
+            p = resolve_uwp_child_pid(hwnd, p)
+            exe = get_exe_name(p)
+        if not exe or exe.lower() in IGNORE_EXE:
+            return True
+        if p in seen_pids:
+            return True
+        seen_pids.add(p)
+        results.append((p, exe, title[:70]))
+        return True
+
+    user32.EnumWindows(EnumProc(_enum_cb), 0)
+
+    def _sort_key(item):
+        _, exe, title = item
+        el = exe.lower()
+        prio = MEDIA_PRIORITY.index(el) if el in MEDIA_PRIORITY else 99
+        return (prio, el, title.lower())
+
+    results.sort(key=_sort_key)
+    return results
+
+
+def stream_from_window_pid(
+    pid: int,
+    label: str,
+    audio_q: "queue.Queue[Optional[np.ndarray]]",
+    stop_ev: threading.Event,
+    vad_model_path: str,
+    on_status: Optional[Callable[[str], None]] = None,
+    vad_threshold: float = 0.28,
+    min_silence_s: float = 0.45,
+    max_speech_s: float = 8.0,
+    auto_gain: bool = True,
+):
+    """Bắt âm thanh riêng của 1 cửa sổ/ứng dụng (WASAPI Process Loopback qua proc_loopback.exe)."""
+    helper = find_proc_loopback_exe()
+    if not helper:
+        raise FileNotFoundError(
+            "Không tìm thấy proc_loopback.exe! Hãy chọn nguồn 'Toàn bộ loa' hoặc tải bản Release v2.1.0+."
+        )
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        [helper, "--pid", str(pid)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=creationflags,
+    )
+    try:
+        # Đọc dòng READY <sr> <ch> từ stderr
+        first_line = proc.stderr.readline().decode("utf-8", errors="replace").strip()
+        if not first_line.startswith("READY"):
+            rest = proc.stderr.read().decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"Không bắt được âm thanh ứng dụng (PID {pid}): {first_line} {rest}")
+        parts = first_line.split()
+        sr = int(parts[1]) if len(parts) > 1 else 48000
+        ch = int(parts[2]) if len(parts) > 2 else 2
+
+        msg = (
+            f"Đang bắt riêng cửa sổ: {label} ({sr}Hz) | "
+            f"VAD={vad_threshold:.2f}, ngắt im={min_silence_s:.2f}s, cắt tối đa={max_speech_s:.1f}s"
+        )
+        if on_status:
+            on_status(msg)
+        else:
+            print(msg, flush=True)
+
+        vad = SileroOnnxVAD(
+            vad_model_path,
+            threshold=vad_threshold,
+            min_silence_s=min_silence_s,
+            min_speech_s=0.20,
+            max_speech_s=max_speech_s,
+        )
+        pending = np.zeros(0, dtype=np.float32)
+        chunk_bytes = int(sr * 0.064) * ch * 4  # ~64ms float32
+
+        while not stop_ev.is_set():
+            raw = proc.stdout.read(chunk_bytes)
+            if not raw:
+                break
+            valid_len = (len(raw) // (ch * 4)) * (ch * 4)
+            if valid_len == 0:
+                continue
+            arr = np.frombuffer(raw[:valid_len], dtype=np.float32).copy()
+            if ch > 1:
+                arr = arr.reshape(-1, ch).mean(axis=1)
+            if sr != 16000:
+                arr = resample_to_16k(arr, sr)
+            if auto_gain:
+                arr = soft_auto_gain(arr)
+            pending = np.concatenate([pending, arr])
+            while len(pending) >= 512:
+                frame, pending = pending[:512], pending[512:]
+                for seg in vad.push_512(frame):
+                    if audio_q.full():
+                        try:
+                            audio_q.get_nowait()
+                        except queue.Empty:
+                            pass
+                    audio_q.put(seg)
+        for seg in vad.flush():
+            audio_q.put(seg)
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
 
 def list_loopback_devices() -> List[Tuple[int, str, int, int]]:

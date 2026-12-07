@@ -15,9 +15,12 @@ import numpy as np
 from engine import Ko2ViRealtimeEngine, default_model_paths, get_app_dir
 from live_translator import (
     SubtitleOverlay,
+    find_proc_loopback_exe,
+    list_audio_windows,
     list_loopback_devices,
     run_worker,
     stream_from_loopback,
+    stream_from_window_pid,
     translate_file,
 )
 from model_downloader import DEFAULT_HF_REPO, download_models_from_hf, models_ready
@@ -26,9 +29,9 @@ from model_downloader import DEFAULT_HF_REPO, download_models_from_hf, models_re
 class Ko2ViDesktopApp:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("KO2VI Live Translator — Gaming CPU Edition (PP1-v2.0.1)")
-        self.root.geometry("800x630")
-        self.root.minsize(720, 540)
+        self.root.title("KO2VI Live Translator — Gaming CPU Edition (PP1-v2.1)")
+        self.root.geometry("820x650")
+        self.root.minsize(740, 560)
         self.root.configure(bg="#141821")
 
         self.engine: Optional[Ko2ViRealtimeEngine] = None
@@ -36,7 +39,8 @@ class Ko2ViDesktopApp:
         self.audio_q: Optional["queue.Queue[Optional[np.ndarray]]"] = None
         self.stop_ev: Optional[threading.Event] = None
         self.running = False
-        self.devices: List[Tuple[int, str, int, int]] = []
+        # Mỗi mục: ("window", pid, label) hoặc ("speaker", dev_index, label)
+        self.sources: List[Tuple[str, int, str]] = []
 
         self._build_ui()
         self._refresh_devices()
@@ -63,19 +67,24 @@ class Ko2ViDesktopApp:
             style="Sub.TLabel",
         ).pack(anchor="w", pady=(2, 0))
 
-        # --- Khung chọn thiết bị âm thanh ---
+        # --- Khung chọn cửa sổ phát tiếng hoặc loa hệ thống ---
         dev_frame = ttk.Frame(self.root, padding=(16, 6))
         dev_frame.pack(fill="x")
-        ttk.Label(dev_frame, text="Nguồn âm thanh loa (Windows WASAPI):").pack(anchor="w")
+        ttk.Label(dev_frame, text="Nguồn âm thanh (Chọn riêng Cửa sổ ứng dụng hoặc Toàn bộ loa):").pack(anchor="w")
         dev_row = ttk.Frame(dev_frame)
         dev_row.pack(fill="x", pady=(4, 0))
         self.dev_var = tk.StringVar()
-        self.dev_combo = ttk.Combobox(dev_row, textvariable=self.dev_var, state="readonly", width=65)
+        self.dev_combo = ttk.Combobox(dev_row, textvariable=self.dev_var, state="readonly", width=70)
         self.dev_combo.pack(side="left", fill="x", expand=True)
         tk.Button(
             dev_row, text="Làm mới", command=self._refresh_devices,
             bg="#263044", fg="#FFFFFF", relief="flat", padx=10, pady=3
         ).pack(side="left", padx=(8, 0))
+        ttk.Label(
+            dev_frame,
+            text="💡 Chọn 🪟 [chrome.exe / msedge.exe / vlc.exe] để chỉ dịch đúng ứng dụng đó (tách sạch tiếng game & Discord!).",
+            style="Sub.TLabel",
+        ).pack(anchor="w", pady=(3, 0))
 
         # --- Khung cấu hình CPU & Sub ---
         cfg = ttk.Frame(self.root, padding=(16, 8))
@@ -216,14 +225,29 @@ class Ko2ViDesktopApp:
         self.root.after(0, lambda: self.status_var.set(msg))
 
     def _refresh_devices(self):
+        self.sources = []
+        names: List[str] = []
+        has_win_capture = find_proc_loopback_exe() is not None
+        if has_win_capture:
+            try:
+                for pid, exe, title in list_audio_windows():
+                    lbl = f"🪟 [{exe}] {title} (PID {pid})"
+                    self.sources.append(("window", pid, f"[{exe}] {title}"))
+                    names.append(lbl)
+            except Exception as e:
+                self._log(f"⚠️ Không đọc được danh sách cửa sổ Windows: {e}")
+
         try:
-            self.devices = list_loopback_devices()
-            names = [f"[{idx}] {name} ({sr}Hz)" for idx, name, sr, _ in self.devices]
-            self.dev_combo["values"] = names
-            if names:
-                self.dev_combo.current(0)
+            for idx, name, sr, _ in list_loopback_devices():
+                lbl = f"🔊 [Toàn bộ loa] {name} ({sr}Hz)"
+                self.sources.append(("speaker", idx, name))
+                names.append(lbl)
         except Exception as e:
             self._log(f"⚠️ Không đọc được thiết bị âm thanh WASAPI: {e}")
+
+        self.dev_combo["values"] = names
+        if names:
+            self.dev_combo.current(0)
 
     def _check_models_on_startup(self):
         if not models_ready():
@@ -285,22 +309,22 @@ class Ko2ViDesktopApp:
             self.start_live()
 
     def start_live(self):
-        if not self.devices:
-            messagebox.showwarning("Chưa có thiết bị loa", "Không tìm thấy thiết bị âm thanh WASAPI loopback.")
+        if not self.sources:
+            messagebox.showwarning("Chưa có nguồn âm thanh", "Không tìm thấy cửa sổ hoặc thiết bị loa nào.")
             return
         sel = self.dev_combo.current()
-        dev_index = self.devices[max(0, sel)][0]
+        src_kind, src_id, src_label = self.sources[max(0, sel)]
         self.btn_start.configure(state="disabled", text="⏳ Đang khởi động...")
 
         def _boot():
             if not self._ensure_engine():
                 self.root.after(0, lambda: self.btn_start.configure(state="normal", text="▶  Bắt đầu dịch Livestream (Hiện Sub nổi)"))
                 return
-            self.root.after(0, lambda: self._launch_streams(dev_index))
+            self.root.after(0, lambda: self._launch_streams(src_kind, src_id, src_label))
 
         threading.Thread(target=_boot, daemon=True).start()
 
-    def _launch_streams(self, dev_index: int):
+    def _launch_streams(self, src_kind: str, src_id: int, src_label: str):
         self.running = True
         self.audio_q = queue.Queue(maxsize=16)
         self.stop_ev = threading.Event()
@@ -321,22 +345,41 @@ class Ko2ViDesktopApp:
         max_sp = float(self.max_sp_var.get())
         use_gain = bool(self.auto_gain_var.get())
 
+        def _capture_wrapper():
+            try:
+                if src_kind == "window":
+                    stream_from_window_pid(
+                        src_id,
+                        src_label,
+                        self.audio_q,
+                        self.stop_ev,
+                        self.engine.vad_model_path,
+                        self._set_status,
+                        vad_thr,
+                        min_sil,
+                        max_sp,
+                        use_gain,
+                    )
+                else:
+                    stream_from_loopback(
+                        self.audio_q,
+                        self.stop_ev,
+                        self.engine.vad_model_path,
+                        src_id,
+                        self._set_status,
+                        vad_thr,
+                        min_sil,
+                        max_sp,
+                        use_gain,
+                    )
+            except Exception as e:
+                self._log(f"❌ Lỗi bắt âm thanh: {e}")
+                self._set_status(f"❌ Lỗi bắt âm thanh: {e}")
+                self.root.after(0, lambda err=str(e): messagebox.showerror("Lỗi bắt âm thanh", err))
+                self.root.after(0, self.stop_live)
+
         threading.Thread(target=run_worker, args=(self.audio_q, self.engine, on_sub), daemon=True).start()
-        threading.Thread(
-            target=stream_from_loopback,
-            args=(
-                self.audio_q,
-                self.stop_ev,
-                self.engine.vad_model_path,
-                dev_index,
-                self._set_status,
-                vad_thr,
-                min_sil,
-                max_sp,
-                use_gain,
-            ),
-            daemon=True,
-        ).start()
+        threading.Thread(target=_capture_wrapper, daemon=True).start()
 
         self.btn_start.configure(
             state="normal", text="⏹  Dừng dịch Livestream", bg="#EF4444", fg="#FFFFFF"
