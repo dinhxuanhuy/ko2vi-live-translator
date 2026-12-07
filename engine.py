@@ -174,25 +174,37 @@ class NllbCT2Translator:
         return vi, (time.perf_counter() - t0) * 1000.0
 
 
+def soft_auto_gain(audio: np.ndarray, target_rms: float = 0.08, max_gain: float = 5.0) -> np.ndarray:
+    """Khuếch đại nhẹ khi âm lượng loa Windows để nhỏ (20-40%), không khuếch đại nhiễu nền tĩnh."""
+    x = np.asarray(audio, dtype=np.float32)
+    if len(x) == 0:
+        return x
+    rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
+    if rms < 0.002 or rms >= target_rms:
+        return x
+    gain = min(max_gain, target_rms / rms)
+    return np.clip(x * gain, -1.0, 1.0).astype(np.float32)
+
+
 class SileroOnnxVAD:
     """Silero VAD thuần ONNX qua sherpa-onnx (0.64 MB, không cần PyTorch)."""
 
     def __init__(
         self,
         vad_model_path: str,
-        threshold: float = 0.58,
-        min_silence_s: float = 0.48,
-        min_speech_s: float = 0.38,
-        max_speech_s: float = 9.5,
+        threshold: float = 0.28,
+        min_silence_s: float = 0.45,
+        min_speech_s: float = 0.20,
+        max_speech_s: float = 8.0,
     ):
         if not os.path.exists(vad_model_path):
             raise FileNotFoundError(f"Không tìm thấy {vad_model_path}")
         cfg = sherpa_onnx.VadModelConfig()
         cfg.silero_vad.model = vad_model_path
-        cfg.silero_vad.threshold = threshold
-        cfg.silero_vad.min_silence_duration = min_silence_s
-        cfg.silero_vad.min_speech_duration = min_speech_s
-        cfg.silero_vad.max_speech_duration = max_speech_s
+        cfg.silero_vad.threshold = float(threshold)
+        cfg.silero_vad.min_silence_duration = float(min_silence_s)
+        cfg.silero_vad.min_speech_duration = float(min_speech_s)
+        cfg.silero_vad.max_speech_duration = float(max_speech_s)
         cfg.silero_vad.window_size = 512
         cfg.sample_rate = 16000
         cfg.num_threads = 1
@@ -260,10 +272,10 @@ class Ko2ViRealtimeEngine:
 def split_vad_sov(
     audio_16k: np.ndarray,
     vad_model_path: Optional[str] = None,
-    threshold: float = 0.58,
-    min_silence_ms: int = 480,
-    min_speech_ms: int = 380,
-    max_speech_s: float = 10.0,
+    threshold: float = 0.28,
+    min_silence_ms: int = 450,
+    min_speech_ms: int = 200,
+    max_speech_s: float = 8.0,
 ) -> List[Tuple[float, float, np.ndarray]]:
     """Tách đoạn thoại bằng Silero VAD ONNX + gom đoạn ngắn chống cắt cụt câu SOV tiếng Hàn."""
     _, _, def_vad = default_model_paths()

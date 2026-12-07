@@ -24,6 +24,7 @@ from engine import (
     SileroOnnxVAD,
     default_model_paths,
     resample_to_16k,
+    soft_auto_gain,
     split_vad_sov,
 )
 
@@ -145,7 +146,7 @@ def run_worker(
         chunk = audio_q.get()
         if chunk is None:
             break
-        if len(chunk) < 6400:  # < 0.4s
+        if len(chunk) < 3200:  # < 0.2s
             continue
         res = engine.process_chunk(chunk)
         if res.vi:
@@ -159,6 +160,10 @@ def stream_from_loopback(
     vad_model_path: str,
     device_index: Optional[int] = None,
     on_status: Optional[Callable[[str], None]] = None,
+    vad_threshold: float = 0.28,
+    min_silence_s: float = 0.45,
+    max_speech_s: float = 8.0,
+    auto_gain: bool = True,
 ):
     """Bắt âm thanh hệ thống Windows (WASAPI loopback) qua PyAudioWPatch + Silero ONNX VAD."""
     import pyaudiowpatch as pyaudio
@@ -178,13 +183,22 @@ def stream_from_loopback(
                         break
         sr = int(target["defaultSampleRate"])
         ch = int(target["maxInputChannels"])
-        msg = f"Đang bắt loa: {target['name']} ({sr} Hz, {ch} ch)"
+        msg = (
+            f"Đang bắt loa: {target['name']} ({sr} Hz) | "
+            f"VAD={vad_threshold:.2f}, ngắt im lặng={min_silence_s:.2f}s, cắt tối đa={max_speech_s:.1f}s"
+        )
         if on_status:
             on_status(msg)
         else:
             print(msg, flush=True)
 
-        vad = SileroOnnxVAD(vad_model_path)
+        vad = SileroOnnxVAD(
+            vad_model_path,
+            threshold=vad_threshold,
+            min_silence_s=min_silence_s,
+            min_speech_s=0.20,
+            max_speech_s=max_speech_s,
+        )
         pending = np.zeros(0, dtype=np.float32)
         frames_per_buf = max(256, int(sr * 0.064))
 
@@ -204,6 +218,8 @@ def stream_from_loopback(
                     arr = arr.reshape(-1, ch).mean(axis=1)
                 if sr != 16000:
                     arr = resample_to_16k(arr, sr)
+                if auto_gain:
+                    arr = soft_auto_gain(arr)
                 pending = np.concatenate([pending, arr])
                 while len(pending) >= 512:
                     frame, pending = pending[:512], pending[512:]
@@ -260,6 +276,9 @@ def translate_file(
     engine: Ko2ViRealtimeEngine,
     srt_out: str,
     on_progress: Optional[Callable[[str], None]] = None,
+    vad_threshold: float = 0.28,
+    min_silence_s: float = 0.45,
+    max_speech_s: float = 8.0,
 ):
     ext = os.path.splitext(file_path)[1].lower()
     wav_tmp = None
@@ -280,7 +299,14 @@ def translate_file(
         audio, _ = sf.read(wav_tmp, dtype="float32")
         os.remove(wav_tmp)
 
-    segs = split_vad_sov(audio, vad_model_path=engine.vad_model_path)
+    segs = split_vad_sov(
+        audio,
+        vad_model_path=engine.vad_model_path,
+        threshold=vad_threshold,
+        min_silence_ms=int(min_silence_s * 1000),
+        min_speech_ms=200,
+        max_speech_s=max_speech_s,
+    )
     if on_progress:
         on_progress(f"Đã tách {len(segs)} đoạn thoại SOV-safe từ {os.path.basename(file_path)}")
     else:

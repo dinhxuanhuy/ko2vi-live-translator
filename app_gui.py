@@ -26,9 +26,9 @@ from model_downloader import DEFAULT_HF_REPO, download_models_from_hf, models_re
 class Ko2ViDesktopApp:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("KO2VI Live Translator — Gaming CPU Edition (PP1-v2)")
-        self.root.geometry("760x560")
-        self.root.minsize(680, 480)
+        self.root.title("KO2VI Live Translator — Gaming CPU Edition (PP1-v2.0.1)")
+        self.root.geometry("800x630")
+        self.root.minsize(720, 540)
         self.root.configure(bg="#141821")
 
         self.engine: Optional[Ko2ViRealtimeEngine] = None
@@ -123,6 +123,41 @@ class Ko2ViDesktopApp:
             command=lambda _: self._on_style_change(), length=120,
             bg="#141821", fg="#E6ECF8", highlightthickness=0, troughcolor="#263044"
         ).grid(row=1, column=4, columnspan=2, sticky="w", pady=(4, 0))
+
+        # --- Tùy chỉnh độ nhạy nghe (VAD) & điểm ngắt dịch cả câu ---
+        ttk.Label(cfg, text="Ngưỡng nghe VAD:").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.vad_thr_var = tk.DoubleVar(value=0.28)
+        tk.Scale(
+            cfg, from_=0.10, to=0.65, resolution=0.02, orient="horizontal", variable=self.vad_thr_var,
+            length=120, bg="#141821", fg="#E6ECF8", highlightthickness=0, troughcolor="#263044"
+        ).grid(row=2, column=1, columnspan=2, sticky="w", pady=(4, 0))
+
+        ttk.Label(cfg, text="Ngắt câu sau im (s):").grid(row=2, column=3, sticky="e", pady=(8, 0), padx=(0, 6))
+        self.min_sil_var = tk.DoubleVar(value=0.45)
+        tk.Spinbox(
+            cfg, from_=0.25, to=1.50, increment=0.05, textvariable=self.min_sil_var,
+            width=5, format="%.2f", bg="#1E2534", fg="#FFFFFF", insertbackground="#FFFFFF"
+        ).grid(row=2, column=4, sticky="w", pady=(8, 0))
+
+        self.auto_gain_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            cfg, text="Tự kích âm khi loa nhỏ", variable=self.auto_gain_var,
+            bg="#141821", fg="#E6ECF8", selectcolor="#1E2534",
+            activebackground="#141821", activeforeground="#FFFFFF"
+        ).grid(row=2, column=5, sticky="w", pady=(8, 0))
+
+        ttk.Label(cfg, text="Cắt tối đa (giây):").grid(row=3, column=0, sticky="w", pady=(6, 0))
+        self.max_sp_var = tk.DoubleVar(value=8.0)
+        tk.Spinbox(
+            cfg, from_=3.0, to=15.0, increment=0.5, textvariable=self.max_sp_var,
+            width=5, format="%.1f", bg="#1E2534", fg="#FFFFFF", insertbackground="#FFFFFF"
+        ).grid(row=3, column=1, sticky="w", padx=(6, 0), pady=(6, 0))
+
+        ttk.Label(
+            cfg,
+            text="(VAD càng thấp = nghe càng nhạy kể cả tiếng nhỏ/BGM; nói liên thanh quá mốc Cắt tối đa sẽ tự dịch)",
+            style="Sub.TLabel",
+        ).grid(row=3, column=2, columnspan=4, sticky="w", padx=(8, 0), pady=(6, 0))
 
         # --- Nút điều khiển chính ---
         btns = ttk.Frame(self.root, padding=(16, 8))
@@ -281,10 +316,25 @@ class Ko2ViDesktopApp:
             if self.overlay:
                 self.overlay.update_text(ko, vi)
 
+        vad_thr = float(self.vad_thr_var.get())
+        min_sil = float(self.min_sil_var.get())
+        max_sp = float(self.max_sp_var.get())
+        use_gain = bool(self.auto_gain_var.get())
+
         threading.Thread(target=run_worker, args=(self.audio_q, self.engine, on_sub), daemon=True).start()
         threading.Thread(
             target=stream_from_loopback,
-            args=(self.audio_q, self.stop_ev, self.engine.vad_model_path, dev_index, self._set_status),
+            args=(
+                self.audio_q,
+                self.stop_ev,
+                self.engine.vad_model_path,
+                dev_index,
+                self._set_status,
+                vad_thr,
+                min_sil,
+                max_sp,
+                use_gain,
+            ),
             daemon=True,
         ).start()
 
@@ -324,7 +374,15 @@ class Ko2ViDesktopApp:
                 if not self._ensure_engine():
                     return
                 self._set_status(f"⏳ Đang dịch file {os.path.basename(fp)}...")
-                translate_file(fp, self.engine, srt_out, on_progress=self._log)
+                translate_file(
+                    fp,
+                    self.engine,
+                    srt_out,
+                    on_progress=self._log,
+                    vad_threshold=float(self.vad_thr_var.get()),
+                    min_silence_s=float(self.min_sil_var.get()),
+                    max_speech_s=float(self.max_sp_var.get()),
+                )
                 self._set_status(f"✅ Đã xuất phụ đề: {srt_out}")
                 self.root.after(0, lambda: messagebox.showinfo("Hoàn tất", f"Đã xuất phụ đề tiếng Việt:\n{srt_out}"))
             except Exception as e:

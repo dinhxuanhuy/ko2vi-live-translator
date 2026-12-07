@@ -51,7 +51,8 @@ GAMING_INITIAL_PROMPT = (
 )
 
 LAUGHTER_ONLY_RE = re.compile(r"^[ㅋㅎㅠㅜ\.!?,~\s]+$")
-NON_SPEECH_EVENTS = ("Laughter", "BGM", "Applause", "Cough", "Sneeze")
+# Không chặn BGM vì livestream game luôn có nhạc nền kèm lời thoại
+NON_SPEECH_EVENTS = ("Laughter", "Applause", "Cough", "Sneeze")
 
 
 def is_non_speech(event: str, text: str) -> bool:
@@ -60,8 +61,8 @@ def is_non_speech(event: str, text: str) -> bool:
         return True
     if LAUGHTER_ONLY_RE.match(t):
         return True
-    # Nếu SenseVoice gắn nhãn tiếng cười/BGM/vỗ tay và text quá ngắn (< 4 ký tự) -> bỏ qua chống bịa
-    if event and any(ev in event for ev in NON_SPEECH_EVENTS) and len(t) < 4:
+    # Chỉ bỏ qua nếu SenseVoice gắn nhãn cười/vỗ tay/ho và văn bản cực ngắn (< 2 ký tự)
+    if event and any(ev in event for ev in NON_SPEECH_EVENTS) and len(t) < 2:
         return True
     return False
 
