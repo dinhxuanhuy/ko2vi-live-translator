@@ -1,0 +1,12 @@
+# Core runtime siêu nhẹ — KHÔNG cần PyTorch / Transformers / SciPy! (~110 MB tổng khi đóng gói .exe)
+sherpa-onnx>=1.10.30
+ctranslate2>=4.5.0
+sentencepiece>=0.2.0
+numpy>=1.26.0
+soundfile>=0.12.1
+
+# Bắt âm thanh loa hệ thống Windows (WASAPI loopback, mở Twitch/YouTube/Chzzk/SOOP là dịch)
+PyAudioWPatch>=0.2.12.6
+
+# Đóng gói thành file .exe (chỉ cần trên máy build, không cần cài trên máy người dùng)
+pyinstaller>=6.10.0
