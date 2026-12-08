@@ -37,6 +37,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          python -c "import onnx_asr, onnxruntime, engine, model_downloader, glossary_gaming, live_translator, app_gui; print('ALL V4 IMPORTS OK:', list(engine.PRESET_SPECS.keys()))"
 
       - name: Build KO2VI_Translator.exe with PyInstaller
         run: |

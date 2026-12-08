@@ -1,15 +1,24 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-PyInstaller spec đóng gói KO2VI_Translator.exe V3 (--onedir, KHÔNG kèm PyTorch/Transformers/SciPy).
+PyInstaller spec đóng gói KO2VI_Translator.exe V4 / Model V5 (--onedir, KHÔNG kèm PyTorch/Transformers/SciPy).
 Chạy: pyinstaller --clean --noconfirm ko2vi.spec
 """
 from PyInstaller.utils.hooks import collect_all
 
 datas = []
 binaries = []
-hiddenimports = ["pyaudiowpatch", "soundfile", "sentencepiece", "faster_whisper", "tokenizers", "av"]
+hiddenimports = [
+    "pyaudiowpatch",
+    "soundfile",
+    "sentencepiece",
+    "onnx_asr",
+    "onnxruntime",
+    "faster_whisper",
+    "tokenizers",
+    "av",
+]
 
-for pkg in ("sherpa_onnx", "ctranslate2", "faster_whisper", "tokenizers"):
+for pkg in ("onnx_asr", "onnxruntime", "sherpa_onnx", "ctranslate2", "faster_whisper", "tokenizers"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

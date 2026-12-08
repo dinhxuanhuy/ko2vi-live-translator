@@ -3,7 +3,7 @@
 ; Sau khi chạy .\build_exe.ps1 xong, mở file này bằng Inno Setup -> bấm Build (Ctrl+F9).
 
 #define MyAppName "KO2VI Live Translator"
-#define MyAppVersion "3.0.0"
+#define MyAppVersion "4.0.0"
 #define MyAppPublisher "KO2VI Gaming CPU Edition"
 #define MyAppExeName "KO2VI_Translator.exe"
 

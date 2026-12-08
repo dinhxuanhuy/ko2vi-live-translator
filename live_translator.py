@@ -1,12 +1,12 @@
 """
-Ứng dụng CLI dịch Livestream Streamer Game Hàn -> Việt chạy THUẦN CPU (Zero-PyTorch PP1-v2).
+Ứng dụng CLI & Streaming Core dịch Livestream Streamer Game Hàn -> Việt thuần CPU (V4 / Model V5).
 
-3 chế độ nguồn đầu vào:
-  1) --source loopback : Bắt âm thanh hệ thống Windows (mở Chzzk / SOOP / YouTube / Twitch là dịch ngay!)
-  2) --source url      : Bắt trực tiếp từ link livestream/YouTube qua yt-dlp + ffmpeg
-  3) --source file     : Dịch file video/audio ra phụ đề .srt
-
-Thêm --overlay để mở cửa sổ phụ đề nổi trong suốt ở đáy màn hình.
+Tính năng nổi bật V4:
+  - Dịch liên tục (Live Draft Rolling-Window mỗi ~0.85s) + Cắt cứng tối đa (Hard Max Cap) -> KHÔNG bao giờ phải đợi 17-25 giây!
+  - 3 nguồn đầu vào:
+      1) Cửa sổ riêng Windows (WASAPI Process Loopback qua proc_loopback.exe)
+      2) Toàn bộ loa hệ thống Windows (WASAPI loopback qua PyAudioWPatch)
+      3) Link livestream/YouTube (--source url) hoặc File Video/Audio -> .srt (--source file)
 """
 import argparse
 import os
@@ -24,11 +24,32 @@ from engine import (
     SileroOnnxVAD,
     SmoothAutoGain,
     all_model_paths,
-    default_model_paths,
     get_app_dir,
     resample_to_16k,
     split_vad_sov,
 )
+
+AudioEvent = Optional[Tuple[np.ndarray, bool]]  # (audio_16k, is_draft) hoặc None để dừng
+
+
+def _enqueue_event(audio_q: "queue.Queue[AudioEvent]", seg: np.ndarray, is_draft: bool):
+    """Đẩy sự kiện âm thanh vào hàng đợi worker: bỏ qua nháp nếu worker đang bận, luôn ưu tiên câu chốt!"""
+    if is_draft:
+        if not audio_q.empty():
+            return
+        try:
+            audio_q.put_nowait((seg, True))
+        except queue.Full:
+            pass
+        return
+
+    # Câu chốt chính thức (is_draft=False)
+    if audio_q.full():
+        try:
+            audio_q.get_nowait()
+        except queue.Empty:
+            pass
+    audio_q.put((seg, False))
 
 
 def find_proc_loopback_exe() -> Optional[str]:
@@ -146,20 +167,22 @@ def list_audio_windows() -> List[Tuple[int, str, str]]:
 def stream_from_window_pid(
     pid: int,
     label: str,
-    audio_q: "queue.Queue[Optional[np.ndarray]]",
+    audio_q: "queue.Queue[AudioEvent]",
     stop_ev: threading.Event,
     vad_model_path: str,
     on_status: Optional[Callable[[str], None]] = None,
-    vad_threshold: float = 0.28,
-    min_silence_s: float = 0.45,
-    max_speech_s: float = 8.0,
-    auto_gain: bool = True,
+    vad_threshold: float = 0.32,
+    min_silence_s: float = 0.42,
+    max_speech_s: float = 6.5,
+    auto_gain: bool = False,
+    enable_draft: bool = True,
+    draft_interval_s: float = 0.85,
 ):
     """Bắt âm thanh riêng của 1 cửa sổ/ứng dụng (WASAPI Process Loopback qua proc_loopback.exe)."""
     helper = find_proc_loopback_exe()
     if not helper:
         raise FileNotFoundError(
-            "Không tìm thấy proc_loopback.exe! Hãy chọn nguồn 'Toàn bộ loa' hoặc tải bản Release v2.1.0+."
+            "Không tìm thấy proc_loopback.exe! Hãy chọn nguồn 'Toàn bộ loa' hoặc tải bản Release v4.0.0."
         )
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -170,7 +193,6 @@ def stream_from_window_pid(
         creationflags=creationflags,
     )
     try:
-        # Đọc dòng READY <sr> <ch> từ stderr
         first_line = proc.stderr.readline().decode("utf-8", errors="replace").strip()
         if not first_line.startswith("READY"):
             rest = proc.stderr.read().decode("utf-8", errors="replace").strip()
@@ -179,9 +201,10 @@ def stream_from_window_pid(
         sr = int(parts[1]) if len(parts) > 1 else 48000
         ch = int(parts[2]) if len(parts) > 2 else 2
 
+        draft_lbl = f"LiveDraft {draft_interval_s:.2f}s" if enable_draft else "Chỉ câu chốt"
         msg = (
             f"Đang bắt riêng cửa sổ: {label} ({sr}Hz) | "
-            f"VAD={vad_threshold:.2f}, ngắt im={min_silence_s:.2f}s, cắt tối đa={max_speech_s:.1f}s"
+            f"{draft_lbl} • VAD={vad_threshold:.2f}, im={min_silence_s:.2f}s, cắt={max_speech_s:.1f}s"
         )
         if on_status:
             on_status(msg)
@@ -192,12 +215,14 @@ def stream_from_window_pid(
             vad_model_path,
             threshold=vad_threshold,
             min_silence_s=min_silence_s,
-            min_speech_s=0.20,
+            min_speech_s=0.22,
             max_speech_s=max_speech_s,
+            draft_interval_s=draft_interval_s,
+            enable_draft=enable_draft,
         )
         agc = SmoothAutoGain() if auto_gain else None
         pending = np.zeros(0, dtype=np.float32)
-        chunk_bytes = int(sr * 0.064) * ch * 4  # ~64ms float32
+        chunk_bytes = int(sr * 0.064) * ch * 4
 
         while not stop_ev.is_set():
             raw = proc.stdout.read(chunk_bytes)
@@ -216,15 +241,10 @@ def stream_from_window_pid(
             pending = np.concatenate([pending, arr])
             while len(pending) >= 512:
                 frame, pending = pending[:512], pending[512:]
-                for seg in vad.push_512(frame):
-                    if audio_q.full():
-                        try:
-                            audio_q.get_nowait()
-                        except queue.Empty:
-                            pass
-                    audio_q.put(seg)
+                for seg, is_draft in vad.push_512_events(frame):
+                    _enqueue_event(audio_q, seg, is_draft)
         for seg in vad.flush():
-            audio_q.put(seg)
+            _enqueue_event(audio_q, seg, False)
     finally:
         try:
             proc.terminate()
@@ -263,7 +283,7 @@ def list_loopback_devices() -> List[Tuple[int, str, int, int]]:
 
 
 class SubtitleOverlay:
-    """Cửa sổ phụ đề nổi luôn ở trên cùng (tkinter, kéo thả được, 0 dependency ngoài)."""
+    """Cửa sổ phụ đề nổi luôn ở trên cùng (tkinter, kéo thả được, phân biệt màu Live Draft vs Câu chốt)."""
 
     def __init__(self, master=None, show_ko: bool = True, font_size: int = 18, alpha: float = 0.86):
         import tkinter as tk
@@ -278,11 +298,12 @@ class SubtitleOverlay:
 
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        w, h = min(1100, int(sw * 0.72)), 112
+        w, h = min(1120, int(sw * 0.74)), 118
         x, y = (sw - w) // 2, sh - h - 72
         self.root.geometry(f"{w}x{h}+{x}+{y}")
 
         self.show_ko = show_ko
+        self.font_size = font_size
         self.lbl_ko = tk.Label(
             self.root,
             text="",
@@ -320,6 +341,7 @@ class SubtitleOverlay:
 
     def set_style(self, font_size: int, alpha: float, show_ko: bool):
         self.show_ko = show_ko
+        self.font_size = font_size
         self.root.attributes("-alpha", max(0.3, min(1.0, alpha)))
         self.lbl_ko.config(font=("Segoe UI", max(10, font_size - 6)))
         self.lbl_vi.config(font=("Segoe UI", font_size, "bold"))
@@ -328,11 +350,30 @@ class SubtitleOverlay:
         elif not show_ko and self.lbl_ko.winfo_ismapped():
             self.lbl_ko.pack_forget()
 
-    def update_text(self, ko: str, vi: str):
+    def update_text(self, ko: str, vi: str, is_draft: bool = False):
         def _apply():
-            if self.root.winfo_exists():
-                self.lbl_ko.config(text=ko if self.show_ko else "")
-                self.lbl_vi.config(text=vi)
+            if not self.root.winfo_exists():
+                return
+            if is_draft:
+                self.lbl_ko.config(
+                    text=(f"● {ko}" if self.show_ko else ""),
+                    fg="#7DD3FC",
+                )
+                self.lbl_vi.config(
+                    text=f"{vi} …",
+                    fg="#CBD5E1",
+                    font=("Segoe UI", self.font_size, "italic"),
+                )
+            else:
+                self.lbl_ko.config(
+                    text=(ko if self.show_ko else ""),
+                    fg="#9BA8C5",
+                )
+                self.lbl_vi.config(
+                    text=vi,
+                    fg="#FFFFFF",
+                    font=("Segoe UI", self.font_size, "bold"),
+                )
 
         self.root.after(0, _apply)
 
@@ -345,34 +386,53 @@ class SubtitleOverlay:
 
 
 def run_worker(
-    audio_q: "queue.Queue[Optional[np.ndarray]]",
+    audio_q: "queue.Queue[AudioEvent]",
     engine: Ko2ViRealtimeEngine,
-    on_sub: Callable[[str, str, float, float, float], None],
+    on_sub: Callable[[str, str, float, float, float, bool], None],
 ):
+    last_draft_ko = ""
     while True:
-        chunk = audio_q.get()
-        if chunk is None:
+        item = audio_q.get()
+        if item is None:
             break
+        chunk, is_draft = item
         if len(chunk) < 3200:  # < 0.2s
             continue
-        res = engine.process_chunk(chunk)
-        if res.vi:
-            dur = len(chunk) / 16000.0
-            on_sub(res.ko_clean, res.vi, dur, res.asr_ms, res.mt_ms)
+        # Nếu là bản nháp nhưng đã có câu mới hơn / câu chốt đang đợi -> bỏ qua bản nháp cũ ngay lập tức!
+        if is_draft and not audio_q.empty():
+            continue
+
+        res = engine.process_chunk(
+            chunk,
+            is_draft=is_draft,
+            prev_ko=last_draft_ko if is_draft else "",
+        )
+        if is_draft:
+            if res.vi:
+                last_draft_ko = res.ko_clean
+                dur = len(chunk) / 16000.0
+                on_sub(res.ko_clean, res.vi, dur, res.asr_ms, res.mt_ms, True)
+        else:
+            last_draft_ko = ""
+            if res.vi:
+                dur = len(chunk) / 16000.0
+                on_sub(res.ko_clean, res.vi, dur, res.asr_ms, res.mt_ms, False)
 
 
 def stream_from_loopback(
-    audio_q: "queue.Queue[Optional[np.ndarray]]",
+    audio_q: "queue.Queue[AudioEvent]",
     stop_ev: threading.Event,
     vad_model_path: str,
     device_index: Optional[int] = None,
     on_status: Optional[Callable[[str], None]] = None,
-    vad_threshold: float = 0.28,
-    min_silence_s: float = 0.45,
-    max_speech_s: float = 8.0,
-    auto_gain: bool = True,
+    vad_threshold: float = 0.32,
+    min_silence_s: float = 0.42,
+    max_speech_s: float = 6.5,
+    auto_gain: bool = False,
+    enable_draft: bool = True,
+    draft_interval_s: float = 0.85,
 ):
-    """Bắt âm thanh hệ thống Windows (WASAPI loopback) qua PyAudioWPatch + Silero ONNX VAD."""
+    """Bắt âm thanh hệ thống Windows (WASAPI loopback) qua PyAudioWPatch + Silero ONNX VAD + Live Draft."""
     import pyaudiowpatch as pyaudio
 
     p = pyaudio.PyAudio()
@@ -390,9 +450,10 @@ def stream_from_loopback(
                         break
         sr = int(target["defaultSampleRate"])
         ch = int(target["maxInputChannels"])
+        draft_lbl = f"LiveDraft {draft_interval_s:.2f}s" if enable_draft else "Chỉ câu chốt"
         msg = (
-            f"Đang bắt loa: {target['name']} ({sr} Hz) | "
-            f"VAD={vad_threshold:.2f}, ngắt im lặng={min_silence_s:.2f}s, cắt tối đa={max_speech_s:.1f}s"
+            f"Đang bắt loa: {target['name']} ({sr}Hz) | "
+            f"{draft_lbl} • VAD={vad_threshold:.2f}, im={min_silence_s:.2f}s, cắt={max_speech_s:.1f}s"
         )
         if on_status:
             on_status(msg)
@@ -403,8 +464,10 @@ def stream_from_loopback(
             vad_model_path,
             threshold=vad_threshold,
             min_silence_s=min_silence_s,
-            min_speech_s=0.20,
+            min_speech_s=0.22,
             max_speech_s=max_speech_s,
+            draft_interval_s=draft_interval_s,
+            enable_draft=enable_draft,
         )
         agc = SmoothAutoGain() if auto_gain else None
         pending = np.zeros(0, dtype=np.float32)
@@ -431,15 +494,10 @@ def stream_from_loopback(
                 pending = np.concatenate([pending, arr])
                 while len(pending) >= 512:
                     frame, pending = pending[:512], pending[512:]
-                    for seg in vad.push_512(frame):
-                        if audio_q.full():
-                            try:
-                                audio_q.get_nowait()
-                            except queue.Empty:
-                                pass
-                        audio_q.put(seg)
+                    for seg, is_draft in vad.push_512_events(frame):
+                        _enqueue_event(audio_q, seg, is_draft)
             for seg in vad.flush():
-                audio_q.put(seg)
+                _enqueue_event(audio_q, seg, False)
         finally:
             stream.stop_stream()
             stream.close()
@@ -449,9 +507,10 @@ def stream_from_loopback(
 
 def stream_from_url(
     url: str,
-    audio_q: "queue.Queue[Optional[np.ndarray]]",
+    audio_q: "queue.Queue[AudioEvent]",
     stop_ev: threading.Event,
     vad_model_path: str,
+    enable_draft: bool = True,
 ):
     """Bắt luồng audio từ YouTube / Chzzk / Twitch / SOOP qua yt-dlp + ffmpeg."""
     yt = subprocess.Popen(
@@ -465,15 +524,15 @@ def stream_from_url(
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
-    vad = SileroOnnxVAD(vad_model_path)
+    vad = SileroOnnxVAD(vad_model_path, enable_draft=enable_draft)
     try:
         while not stop_ev.is_set():
             raw = ff.stdout.read(512 * 4)
             if not raw or len(raw) < 512 * 4:
                 break
             frame = np.frombuffer(raw, dtype=np.float32).copy()
-            for seg in vad.push_512(frame):
-                audio_q.put(seg)
+            for seg, is_draft in vad.push_512_events(frame):
+                _enqueue_event(audio_q, seg, is_draft)
     finally:
         ff.terminate()
         yt.terminate()
@@ -484,9 +543,9 @@ def translate_file(
     engine: Ko2ViRealtimeEngine,
     srt_out: str,
     on_progress: Optional[Callable[[str], None]] = None,
-    vad_threshold: float = 0.28,
-    min_silence_s: float = 0.45,
-    max_speech_s: float = 8.0,
+    vad_threshold: float = 0.32,
+    min_silence_s: float = 0.42,
+    max_speech_s: float = 6.5,
 ):
     ext = os.path.splitext(file_path)[1].lower()
     wav_tmp = None
@@ -512,7 +571,7 @@ def translate_file(
         vad_model_path=engine.vad_model_path,
         threshold=vad_threshold,
         min_silence_ms=int(min_silence_s * 1000),
-        min_speech_ms=200,
+        min_speech_ms=220,
         max_speech_s=max_speech_s,
     )
     if on_progress:
@@ -550,19 +609,21 @@ def translate_file(
 
 def main():
     paths = all_model_paths()
-    ap = argparse.ArgumentParser(description="KO->VI Gaming Livestream Translator (Pure CPU V3)")
-    ap.add_argument("--preset", choices=["v3_pro", "v3_balanced", "v2_lite"], default="v3_pro")
+    ap = argparse.ArgumentParser(description="KO->VI Gaming Livestream Translator (Pure CPU V4 / Model V5)")
+    ap.add_argument("--preset", choices=["v5_turbo", "v5_pro", "v5_sensevoice", "v2_lite"], default="v5_turbo")
     ap.add_argument("--source", choices=["loopback", "url", "file"], default="loopback")
     ap.add_argument("--url", type=str, default="")
     ap.add_argument("--file", type=str, default="")
     ap.add_argument("--srt-out", type=str, default="output.vi.srt")
-    ap.add_argument("--asr", choices=["sensevoice", "whisper_ko"], default=None)
+    ap.add_argument("--asr", choices=["conformer_kr", "sensevoice", "whisper_ko"], default=None)
+    ap.add_argument("--conformer-dir", type=str, default=paths["conformer_kr"])
     ap.add_argument("--sensevoice-dir", type=str, default=paths["sensevoice"])
     ap.add_argument("--whisper-dir", type=str, default=paths["whisper_ko"])
     ap.add_argument("--vad-model", type=str, default=paths["vad"])
     ap.add_argument("--mt-dir", type=str, default=None)
     ap.add_argument("--mt-beam", type=int, default=1)
-    ap.add_argument("--threads", type=int, default=min(4, os.cpu_count() or 4))
+    ap.add_argument("--no-draft", action="store_true", help="Tắt bản nháp liên tục (chỉ dịch khi chốt câu)")
+    ap.add_argument("--threads", type=int, default=min(6, max(4, (os.cpu_count() or 4) // 2)))
     ap.add_argument("--overlay", action="store_true", help="Hiện cửa sổ phụ đề nổi trên màn hình")
     args = ap.parse_args()
 
@@ -570,6 +631,7 @@ def main():
         preset=args.preset,
         mt_dir=args.mt_dir,
         asr_backend=args.asr,
+        conformer_dir=args.conformer_dir,
         sensevoice_dir=args.sensevoice_dir,
         whisper_dir=args.whisper_dir,
         vad_model_path=args.vad_model,
@@ -582,17 +644,20 @@ def main():
         return
 
     overlay = SubtitleOverlay() if args.overlay else None
-    audio_q: "queue.Queue[Optional[np.ndarray]]" = queue.Queue(maxsize=16)
+    audio_q: "queue.Queue[AudioEvent]" = queue.Queue(maxsize=16)
     stop_ev = threading.Event()
 
-    def on_sub(ko: str, vi: str, dur: float, asr_ms: float, mt_ms: float):
-        print(
-            f"[{dur:4.1f}s | ASR {asr_ms:4.0f}ms + MT {mt_ms:4.0f}ms] KO: {ko}\n"
-            f"{' ':36}VI: {vi}\n",
-            flush=True,
-        )
+    def on_sub(ko: str, vi: str, dur: float, asr_ms: float, mt_ms: float, is_draft: bool):
+        if is_draft:
+            print(f"  [LIVE {dur:3.1f}s] {vi}", flush=True)
+        else:
+            print(
+                f"[{dur:4.1f}s | ASR {asr_ms:4.0f}ms + MT {mt_ms:4.0f}ms] KO: {ko}\n"
+                f"{' ':36}VI: {vi}\n",
+                flush=True,
+            )
         if overlay:
-            overlay.update_text(ko, vi)
+            overlay.update_text(ko, vi, is_draft=is_draft)
 
     wt = threading.Thread(target=run_worker, args=(audio_q, engine, on_sub), daemon=True)
     wt.start()
@@ -600,14 +665,19 @@ def main():
     if args.source == "loopback":
         cap_t = threading.Thread(
             target=stream_from_loopback,
-            args=(audio_q, stop_ev, engine.vad_model_path),
+            kwargs=dict(
+                audio_q=audio_q,
+                stop_ev=stop_ev,
+                vad_model_path=engine.vad_model_path,
+                enable_draft=not args.no_draft,
+            ),
             daemon=True,
         )
     else:
         assert args.url, "Cần truyền --url khi dùng --source url"
         cap_t = threading.Thread(
             target=stream_from_url,
-            args=(args.url, audio_q, stop_ev, engine.vad_model_path),
+            args=(args.url, audio_q, stop_ev, engine.vad_model_path, not args.no_draft),
             daemon=True,
         )
     cap_t.start()
@@ -616,7 +686,7 @@ def main():
         if overlay:
             overlay.mainloop()
         else:
-            print("Đang chạy dịch livestream... Nhấn Ctrl+C để dừng.")
+            print("Đang chạy dịch livestream liên tục... Nhấn Ctrl+C để dừng.")
             while cap_t.is_alive():
                 time.sleep(0.5)
     except KeyboardInterrupt:

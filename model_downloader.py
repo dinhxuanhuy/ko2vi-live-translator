@@ -14,6 +14,12 @@ COMPONENT_FILES: Dict[str, List[str]] = {
     "vad": [
         "silero_vad.onnx",
     ],
+    "conformer_kr": [
+        "conformer-ctc-medium-kr-int8/config.json",
+        "conformer-ctc-medium-kr-int8/model.onnx",
+        "conformer-ctc-medium-kr-int8/tokens.txt",
+        "conformer-ctc-medium-kr-int8/vocab.txt",
+    ],
     "sensevoice": [
         "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx",
         "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt",
@@ -25,13 +31,21 @@ COMPONENT_FILES: Dict[str, List[str]] = {
         "whisper-small-ko-ct2-int8/tokenizer.json",
         "whisper-small-ko-ct2-int8/vocabulary.json",
     ],
-    "nllb600m_v2": [
-        "nllb600m-ko2vi-gaming-ct2-int8/config.json",
-        "nllb600m-ko2vi-gaming-ct2-int8/model.bin",
-        "nllb600m-ko2vi-gaming-ct2-int8/sentencepiece.bpe.model",
-        "nllb600m-ko2vi-gaming-ct2-int8/shared_vocabulary.json",
-        "nllb600m-ko2vi-gaming-ct2-int8/special_tokens_map.json",
-        "nllb600m-ko2vi-gaming-ct2-int8/tokenizer_config.json",
+    "nllb13b_v5_turbo": [
+        "nllb13b-v5-turbo-ct2-int8/config.json",
+        "nllb13b-v5-turbo-ct2-int8/model.bin",
+        "nllb13b-v5-turbo-ct2-int8/sentencepiece.bpe.model",
+        "nllb13b-v5-turbo-ct2-int8/shared_vocabulary.json",
+        "nllb13b-v5-turbo-ct2-int8/special_tokens_map.json",
+        "nllb13b-v5-turbo-ct2-int8/tokenizer_config.json",
+    ],
+    "nllb13b_v5_full": [
+        "nllb13b-v5-full-ct2-int8/config.json",
+        "nllb13b-v5-full-ct2-int8/model.bin",
+        "nllb13b-v5-full-ct2-int8/sentencepiece.bpe.model",
+        "nllb13b-v5-full-ct2-int8/shared_vocabulary.json",
+        "nllb13b-v5-full-ct2-int8/special_tokens_map.json",
+        "nllb13b-v5-full-ct2-int8/tokenizer_config.json",
     ],
     "nllb13b_v3": [
         "nllb13b-v3-gaming-ct2-int8/config.json",
@@ -41,11 +55,19 @@ COMPONENT_FILES: Dict[str, List[str]] = {
         "nllb13b-v3-gaming-ct2-int8/special_tokens_map.json",
         "nllb13b-v3-gaming-ct2-int8/tokenizer_config.json",
     ],
+    "nllb600m_v2": [
+        "nllb600m-ko2vi-gaming-ct2-int8/config.json",
+        "nllb600m-ko2vi-gaming-ct2-int8/model.bin",
+        "nllb600m-ko2vi-gaming-ct2-int8/sentencepiece.bpe.model",
+        "nllb600m-ko2vi-gaming-ct2-int8/shared_vocabulary.json",
+        "nllb600m-ko2vi-gaming-ct2-int8/special_tokens_map.json",
+        "nllb600m-ko2vi-gaming-ct2-int8/tokenizer_config.json",
+    ],
 }
 
 
-def required_files_for_preset(preset: str = "v3_pro") -> List[str]:
-    spec = PRESET_SPECS.get(preset, PRESET_SPECS["v3_pro"])
+def required_files_for_preset(preset: str = "v5_turbo") -> List[str]:
+    spec = PRESET_SPECS.get(preset, PRESET_SPECS["v5_turbo"])
     return (
         COMPONENT_FILES["vad"]
         + COMPONENT_FILES[spec["asr_backend"]]
@@ -53,23 +75,23 @@ def required_files_for_preset(preset: str = "v3_pro") -> List[str]:
     )
 
 
-def get_missing_model_files(preset: str = "v3_pro") -> List[Tuple[str, str]]:
+def get_missing_model_files(preset: str = "v5_turbo") -> List[Tuple[str, str]]:
     models_root = os.path.join(get_app_dir(), "models")
     missing: List[Tuple[str, str]] = []
     for rel in required_files_for_preset(preset):
         dest = os.path.join(models_root, rel.replace("/", os.sep))
-        if not os.path.exists(dest) or os.path.getsize(dest) < 100:
+        if not os.path.exists(dest) or os.path.getsize(dest) < 50:
             missing.append((rel, rel))
     return missing
 
 
-def models_ready(preset: str = "v3_pro") -> bool:
+def models_ready(preset: str = "v5_turbo") -> bool:
     return len(get_missing_model_files(preset)) == 0
 
 
 def download_models_from_hf(
     hf_repo: str = DEFAULT_HF_REPO,
-    preset: str = "v3_pro",
+    preset: str = "v5_turbo",
     on_progress: Optional[Callable[[str, float], None]] = None,
 ) -> None:
     """Tải các file model còn thiếu cho preset đã chọn từ HuggingFace Hub vào thư mục models/."""
@@ -88,7 +110,7 @@ def download_models_from_hf(
         tmp = dest + ".part"
         short_name = f"{os.path.basename(os.path.dirname(local_rel))}/{os.path.basename(local_rel)}" if "/" in local_rel else local_rel
 
-        req = urllib.request.Request(url, headers={"User-Agent": "KO2VI-Live-Translator/3.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "KO2VI-Live-Translator/4.0"})
         with urllib.request.urlopen(req, timeout=120) as resp:
             total_bytes = int(resp.headers.get("Content-Length") or 0)
             downloaded = 0

@@ -1,9 +1,10 @@
 """
-KO2VI Gaming Livestream Translator V3 — Windows Desktop App (GUI, thuần CPU, Zero-PyTorch).
-Hỗ trợ 3 Preset:
-  - V3-Pro      : SungBeom/whisper-small-ko INT8 + NLLB-1.3B v3 Hunyuan-distilled (Chính xác nhất)
-  - V3-Balanced : SenseVoiceSmall INT8 + NLLB-1.3B v3 Hunyuan-distilled (Nhanh + Dịch mượt)
-  - V2-Lite     : SenseVoiceSmall INT8 + NLLB-600M v2 (Siêu nhẹ RAM < 1.5GB)
+KO2VI Gaming Livestream Translator V4 — Windows Desktop App (GUI, thuần CPU, Zero-PyTorch).
+Model Chính V5 (Mega-Corpus 243k chống overfit: OPUS Human + Hunyuan-7B + Qwen3-14B Esports/LCK/Vlog):
+  - V5-Turbo (Khuyên dùng) : Conformer-CTC-Medium-KR (198MB) + NLLB-1.3B v5-Turbo 24/12 (836MB) — Dịch liên tục Live Draft!
+  - V5-Pro                 : Conformer-CTC-Medium-KR (198MB) + NLLB-1.3B v5-Full  24/24 (1.14GB) — Kỷ lục 24.44 BLEU / 46.69 chrF!
+  - V5-SenseVoice          : SenseVoiceSmall INT8 + NLLB-1.3B v5-Turbo (Dự phòng đa ngôn ngữ Hàn/Anh)
+  - V2-Lite                : SenseVoiceSmall INT8 + NLLB-600M v2 (Máy yếu / RAM < 1.5GB)
 """
 import gc
 import os
@@ -13,10 +14,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import List, Optional, Tuple
 
-import numpy as np
-
 from engine import PRESET_SPECS, Ko2ViRealtimeEngine, get_app_dir
 from live_translator import (
+    AudioEvent,
     SubtitleOverlay,
     find_proc_loopback_exe,
     list_audio_windows,
@@ -32,20 +32,20 @@ from model_downloader import DEFAULT_HF_REPO, download_models_from_hf, models_re
 class Ko2ViDesktopApp:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("KO2VI Live Translator V3 — Gaming CPU Edition")
-        self.root.geometry("850x690")
-        self.root.minsize(760, 590)
+        self.root.title("KO2VI Live Translator V4 — Gaming CPU Edition (Model V5)")
+        self.root.geometry("870x710")
+        self.root.minsize(780, 610)
         self.root.configure(bg="#141821")
 
         self.engine: Optional[Ko2ViRealtimeEngine] = None
         self.loaded_preset: Optional[str] = None
         self.loaded_threads: Optional[int] = None
         self.overlay: Optional[SubtitleOverlay] = None
-        self.audio_q: Optional["queue.Queue[Optional[np.ndarray]]"] = None
+        self.audio_q: Optional["queue.Queue[AudioEvent]"] = None
         self.stop_ev: Optional[threading.Event] = None
         self.running = False
         self.sources: List[Tuple[str, int, str]] = []
-        self.preset_keys = ["v3_pro", "v3_balanced", "v2_lite"]
+        self.preset_keys = ["v5_turbo", "v5_pro", "v5_sensevoice", "v2_lite"]
 
         self._build_ui()
         self._refresh_devices()
@@ -69,14 +69,14 @@ class Ko2ViDesktopApp:
 
         top = ttk.Frame(self.root, padding=(16, 12, 16, 6))
         top.pack(fill="x")
-        ttk.Label(top, text="KO → VI Gaming Livestream Translator V3 (Thuần CPU)", style="Header.TLabel").pack(anchor="w")
+        ttk.Label(top, text="KO → VI Gaming Livestream Translator V4 (Thuần CPU)", style="Header.TLabel").pack(anchor="w")
         ttk.Label(
             top,
-            text="Whisper-KO / SenseVoice + NLLB-1.3B v3 (chưng cất từ Hunyuan-MT-7B WMT25 #1) • Bắt riêng từng cửa sổ Windows",
+            text="Conformer-KR (5.89% CER) + NLLB-1.3B V5 (243k Esports/LCK/Đời sống) • Dịch liên tục Live Draft • Bắt riêng cửa sổ",
             style="Sub.TLabel",
         ).pack(anchor="w", pady=(2, 0))
 
-        # --- Chọn cấu hình chất lượng (Preset V3-Pro / V3-Balanced / V2-Lite) ---
+        # --- Chọn cấu hình chất lượng (Preset V5-Turbo / V5-Pro / V5-SenseVoice / V2-Lite) ---
         p_frame = ttk.Frame(self.root, padding=(16, 4))
         p_frame.pack(fill="x")
         ttk.Label(p_frame, text="Chế độ Model AI (tự động tải model tương ứng khi bấm Bắt đầu):").pack(anchor="w")
@@ -86,9 +86,9 @@ class Ko2ViDesktopApp:
             textvariable=self.preset_var,
             state="readonly",
             values=[PRESET_SPECS[k]["label"] for k in self.preset_keys],
-            width=76,
+            width=78,
         )
-        self.preset_combo.current(0)  # Mặc định V3-Pro
+        self.preset_combo.current(0)  # Mặc định V5-Turbo (Model Chính siêu nhanh & mượt)
         self.preset_combo.bind("<<ComboboxSelected>>", lambda _: self._check_models_on_startup())
         self.preset_combo.pack(fill="x", pady=(3, 0))
 
@@ -99,7 +99,7 @@ class Ko2ViDesktopApp:
         dev_row = ttk.Frame(dev_frame)
         dev_row.pack(fill="x", pady=(4, 0))
         self.dev_var = tk.StringVar()
-        self.dev_combo = ttk.Combobox(dev_row, textvariable=self.dev_var, state="readonly", width=70)
+        self.dev_combo = ttk.Combobox(dev_row, textvariable=self.dev_var, state="readonly", width=72)
         self.dev_combo.pack(side="left", fill="x", expand=True)
         tk.Button(
             dev_row, text="Làm mới", command=self._refresh_devices,
@@ -111,7 +111,7 @@ class Ko2ViDesktopApp:
             style="Sub.TLabel",
         ).pack(anchor="w", pady=(3, 0))
 
-        # --- Khung cấu hình CPU, Sub & VAD ---
+        # --- Khung cấu hình CPU, Sub, Live Draft & VAD ---
         cfg = ttk.Frame(self.root, padding=(16, 6))
         cfg.pack(fill="x")
 
@@ -120,7 +120,7 @@ class Ko2ViDesktopApp:
         tk.Spinbox(
             cfg, from_=1, to=max(2, os.cpu_count() or 8), textvariable=self.threads_var,
             width=5, bg="#1E2534", fg="#FFFFFF", insertbackground="#FFFFFF"
-        ).grid(row=0, column=1, sticky="w", padx=(6, 18))
+        ).grid(row=0, column=1, sticky="w", padx=(6, 16))
 
         ttk.Label(cfg, text="Chế độ dịch:").grid(row=0, column=2, sticky="w")
         self.beam_var = tk.IntVar(value=1)
@@ -133,7 +133,7 @@ class Ko2ViDesktopApp:
             cfg, text="Mượt (beam=2)", variable=self.beam_var, value=2,
             command=self._on_beam_change, bg="#141821", fg="#E6ECF8", selectcolor="#1E2534",
             activebackground="#141821", activeforeground="#FFFFFF"
-        ).grid(row=0, column=4, sticky="w", padx=(0, 14))
+        ).grid(row=0, column=4, sticky="w", padx=(0, 12))
 
         self.show_ko_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
@@ -156,23 +156,30 @@ class Ko2ViDesktopApp:
             cfg, from_=0.4, to=1.0, resolution=0.05, orient="horizontal", variable=self.alpha_var,
             command=lambda _: self._on_style_change(), length=120,
             bg="#141821", fg="#E6ECF8", highlightthickness=0, troughcolor="#263044"
-        ).grid(row=1, column=4, columnspan=2, sticky="w", pady=(4, 0))
+        ).grid(row=1, column=4, sticky="w", pady=(4, 0))
+
+        self.live_draft_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            cfg, text="⚡ Dịch liên tục (Live Draft)", variable=self.live_draft_var,
+            bg="#141821", fg="#7DD3FC", selectcolor="#1E2534",
+            activebackground="#141821", activeforeground="#FFFFFF"
+        ).grid(row=1, column=5, sticky="w", pady=(8, 0))
 
         ttk.Label(cfg, text="Ngưỡng nghe VAD:").grid(row=2, column=0, sticky="w", pady=(8, 0))
-        self.vad_thr_var = tk.DoubleVar(value=0.28)
+        self.vad_thr_var = tk.DoubleVar(value=0.32)
         tk.Scale(
-            cfg, from_=0.10, to=0.65, resolution=0.02, orient="horizontal", variable=self.vad_thr_var,
+            cfg, from_=0.12, to=0.65, resolution=0.02, orient="horizontal", variable=self.vad_thr_var,
             length=120, bg="#141821", fg="#E6ECF8", highlightthickness=0, troughcolor="#263044"
         ).grid(row=2, column=1, columnspan=2, sticky="w", pady=(4, 0))
 
         ttk.Label(cfg, text="Ngắt câu sau im (s):").grid(row=2, column=3, sticky="e", pady=(8, 0), padx=(0, 6))
-        self.min_sil_var = tk.DoubleVar(value=0.45)
+        self.min_sil_var = tk.DoubleVar(value=0.42)
         tk.Spinbox(
             cfg, from_=0.25, to=1.50, increment=0.05, textvariable=self.min_sil_var,
             width=5, format="%.2f", bg="#1E2534", fg="#FFFFFF", insertbackground="#FFFFFF"
         ).grid(row=2, column=4, sticky="w", pady=(8, 0))
 
-        self.auto_gain_var = tk.BooleanVar(value=False)  # Chuẩn hóa mượt sau VAD đã luôn bật; chỉ tích nếu loa hệ thống quá nhỏ
+        self.auto_gain_var = tk.BooleanVar(value=False)
         tk.Checkbutton(
             cfg, text="Kích âm mượt (khi loa nhỏ)", variable=self.auto_gain_var,
             bg="#141821", fg="#E6ECF8", selectcolor="#1E2534",
@@ -180,15 +187,15 @@ class Ko2ViDesktopApp:
         ).grid(row=2, column=5, sticky="w", pady=(8, 0))
 
         ttk.Label(cfg, text="Cắt tối đa (giây):").grid(row=3, column=0, sticky="w", pady=(6, 0))
-        self.max_sp_var = tk.DoubleVar(value=8.0)
+        self.max_sp_var = tk.DoubleVar(value=6.5)
         tk.Spinbox(
-            cfg, from_=3.0, to=15.0, increment=0.5, textvariable=self.max_sp_var,
+            cfg, from_=3.0, to=12.0, increment=0.5, textvariable=self.max_sp_var,
             width=5, format="%.1f", bg="#1E2534", fg="#FFFFFF", insertbackground="#FFFFFF"
         ).grid(row=3, column=1, sticky="w", padx=(6, 0), pady=(6, 0))
 
         ttk.Label(
             cfg,
-            text="(VAD càng thấp = nghe càng nhạy; nói liên thanh quá mốc Cắt tối đa sẽ tự dịch)",
+            text="(Live Draft hiện chữ xám nghiêng cập nhật mỗi ~0.85s khi đang nói, chốt trắng ngay khi ngừng hoặc chạm mốc cắt)",
             style="Sub.TLabel",
         ).grid(row=3, column=2, columnspan=4, sticky="w", padx=(8, 0), pady=(6, 0))
 
@@ -218,7 +225,7 @@ class Ko2ViDesktopApp:
         # --- Lịch sử phụ đề ---
         log_frame = ttk.Frame(self.root, padding=(16, 4, 16, 8))
         log_frame.pack(fill="both", expand=True)
-        ttk.Label(log_frame, text="Lịch sử phụ đề trực tiếp (kéo thanh sub nổi trên màn hình bằng chuột trái):").pack(anchor="w")
+        ttk.Label(log_frame, text="Lịch sử phụ đề đã chốt (kéo thanh sub nổi trên màn hình bằng chuột trái):").pack(anchor="w")
         self.log_box = scrolledtext.ScrolledText(
             log_frame, wrap="word", bg="#0D1017", fg="#E6ECF8",
             font=("Consolas", 10), relief="flat", padx=10, pady=8
@@ -367,15 +374,19 @@ class Ko2ViDesktopApp:
             alpha=float(self.alpha_var.get()),
         )
 
-        def on_sub(ko: str, vi: str, dur: float, asr_ms: float, mt_ms: float):
-            self._log(f"[{dur:4.1f}s | ASR {asr_ms:3.0f}ms + MT {mt_ms:3.0f}ms] KO: {ko}\n{' ':31}VI: {vi}\n")
+        def on_sub(ko: str, vi: str, dur: float, asr_ms: float, mt_ms: float, is_draft: bool):
             if self.overlay:
-                self.overlay.update_text(ko, vi)
+                self.overlay.update_text(ko, vi, is_draft=is_draft)
+            if is_draft:
+                self._set_status(f"● Live ({dur:.1f}s | {asr_ms:.0f}+{mt_ms:.0f}ms): {vi[:95]}")
+            else:
+                self._log(f"[{dur:4.1f}s | ASR {asr_ms:3.0f}ms + MT {mt_ms:3.0f}ms] KO: {ko}\n{' ':31}VI: {vi}\n")
 
         vad_thr = float(self.vad_thr_var.get())
         min_sil = float(self.min_sil_var.get())
         max_sp = float(self.max_sp_var.get())
         use_gain = bool(self.auto_gain_var.get())
+        use_draft = bool(self.live_draft_var.get())
 
         def _capture_wrapper():
             try:
@@ -384,11 +395,13 @@ class Ko2ViDesktopApp:
                         src_id, src_label, self.audio_q, self.stop_ev,
                         self.engine.vad_model_path, self._set_status,
                         vad_thr, min_sil, max_sp, use_gain,
+                        enable_draft=use_draft, draft_interval_s=0.85,
                     )
                 else:
                     stream_from_loopback(
                         self.audio_q, self.stop_ev, self.engine.vad_model_path,
                         src_id, self._set_status, vad_thr, min_sil, max_sp, use_gain,
+                        enable_draft=use_draft, draft_interval_s=0.85,
                     )
             except Exception as e:
                 self._log(f"❌ Lỗi bắt âm thanh: {e}")
