@@ -1,6 +1,7 @@
-# Core runtime siêu nhẹ — KHÔNG cần PyTorch / Transformers / SciPy! (~110 MB tổng khi đóng gói .exe)
+# Core runtime siêu nhẹ V3 — KHÔNG cần PyTorch / Transformers / SciPy!
 sherpa-onnx>=1.10.30
 ctranslate2>=4.5.0
+faster-whisper>=1.1.0
 sentencepiece>=0.2.0
 numpy>=1.26.0
 soundfile>=0.12.1

@@ -22,10 +22,11 @@ import soundfile as sf
 from engine import (
     Ko2ViRealtimeEngine,
     SileroOnnxVAD,
+    SmoothAutoGain,
+    all_model_paths,
     default_model_paths,
     get_app_dir,
     resample_to_16k,
-    soft_auto_gain,
     split_vad_sov,
 )
 
@@ -194,6 +195,7 @@ def stream_from_window_pid(
             min_speech_s=0.20,
             max_speech_s=max_speech_s,
         )
+        agc = SmoothAutoGain() if auto_gain else None
         pending = np.zeros(0, dtype=np.float32)
         chunk_bytes = int(sr * 0.064) * ch * 4  # ~64ms float32
 
@@ -209,8 +211,8 @@ def stream_from_window_pid(
                 arr = arr.reshape(-1, ch).mean(axis=1)
             if sr != 16000:
                 arr = resample_to_16k(arr, sr)
-            if auto_gain:
-                arr = soft_auto_gain(arr)
+            if agc is not None:
+                arr = agc.process(arr)
             pending = np.concatenate([pending, arr])
             while len(pending) >= 512:
                 frame, pending = pending[:512], pending[512:]
@@ -404,6 +406,7 @@ def stream_from_loopback(
             min_speech_s=0.20,
             max_speech_s=max_speech_s,
         )
+        agc = SmoothAutoGain() if auto_gain else None
         pending = np.zeros(0, dtype=np.float32)
         frames_per_buf = max(256, int(sr * 0.064))
 
@@ -423,8 +426,8 @@ def stream_from_loopback(
                     arr = arr.reshape(-1, ch).mean(axis=1)
                 if sr != 16000:
                     arr = resample_to_16k(arr, sr)
-                if auto_gain:
-                    arr = soft_auto_gain(arr)
+                if agc is not None:
+                    arr = agc.process(arr)
                 pending = np.concatenate([pending, arr])
                 while len(pending) >= 512:
                     frame, pending = pending[:512], pending[512:]
@@ -546,28 +549,30 @@ def translate_file(
 
 
 def main():
-    def_mt, def_sv, def_vad = default_model_paths()
-    ap = argparse.ArgumentParser(description="KO->VI Gaming Livestream Translator (Pure CPU Zero-PyTorch PP1-v2)")
+    paths = all_model_paths()
+    ap = argparse.ArgumentParser(description="KO->VI Gaming Livestream Translator (Pure CPU V3)")
+    ap.add_argument("--preset", choices=["v3_pro", "v3_balanced", "v2_lite"], default="v3_pro")
     ap.add_argument("--source", choices=["loopback", "url", "file"], default="loopback")
     ap.add_argument("--url", type=str, default="")
     ap.add_argument("--file", type=str, default="")
     ap.add_argument("--srt-out", type=str, default="output.vi.srt")
-    ap.add_argument("--asr", choices=["sensevoice", "whisper"], default="sensevoice")
-    ap.add_argument("--sensevoice-dir", type=str, default=def_sv)
-    ap.add_argument("--vad-model", type=str, default=def_vad)
-    ap.add_argument("--whisper-size", type=str, default="small")
-    ap.add_argument("--mt-dir", type=str, default=def_mt)
+    ap.add_argument("--asr", choices=["sensevoice", "whisper_ko"], default=None)
+    ap.add_argument("--sensevoice-dir", type=str, default=paths["sensevoice"])
+    ap.add_argument("--whisper-dir", type=str, default=paths["whisper_ko"])
+    ap.add_argument("--vad-model", type=str, default=paths["vad"])
+    ap.add_argument("--mt-dir", type=str, default=None)
     ap.add_argument("--mt-beam", type=int, default=1)
     ap.add_argument("--threads", type=int, default=min(4, os.cpu_count() or 4))
     ap.add_argument("--overlay", action="store_true", help="Hiện cửa sổ phụ đề nổi trên màn hình")
     args = ap.parse_args()
 
     engine = Ko2ViRealtimeEngine(
+        preset=args.preset,
         mt_dir=args.mt_dir,
         asr_backend=args.asr,
         sensevoice_dir=args.sensevoice_dir,
+        whisper_dir=args.whisper_dir,
         vad_model_path=args.vad_model,
-        whisper_size=args.whisper_size,
         num_threads=args.threads,
         mt_beam=args.mt_beam,
     )

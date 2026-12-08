@@ -1,8 +1,11 @@
 """
-KO2VI Gaming Livestream Translator — Windows Desktop App (GUI, thuần CPU, sẵn sàng đóng gói .exe).
-Chạy trực tiếp: python app_gui.py
-Đóng gói .exe : .\build_exe.ps1  ->  dist\KO2VI_Translator\KO2VI_Translator.exe
+KO2VI Gaming Livestream Translator V3 — Windows Desktop App (GUI, thuần CPU, Zero-PyTorch).
+Hỗ trợ 3 Preset:
+  - V3-Pro      : SungBeom/whisper-small-ko INT8 + NLLB-1.3B v3 Hunyuan-distilled (Chính xác nhất)
+  - V3-Balanced : SenseVoiceSmall INT8 + NLLB-1.3B v3 Hunyuan-distilled (Nhanh + Dịch mượt)
+  - V2-Lite     : SenseVoiceSmall INT8 + NLLB-600M v2 (Siêu nhẹ RAM < 1.5GB)
 """
+import gc
 import os
 import queue
 import threading
@@ -12,7 +15,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
-from engine import Ko2ViRealtimeEngine, default_model_paths, get_app_dir
+from engine import PRESET_SPECS, Ko2ViRealtimeEngine, get_app_dir
 from live_translator import (
     SubtitleOverlay,
     find_proc_loopback_exe,
@@ -29,23 +32,29 @@ from model_downloader import DEFAULT_HF_REPO, download_models_from_hf, models_re
 class Ko2ViDesktopApp:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("KO2VI Live Translator — Gaming CPU Edition (PP1-v2.1)")
-        self.root.geometry("820x650")
-        self.root.minsize(740, 560)
+        self.root.title("KO2VI Live Translator V3 — Gaming CPU Edition")
+        self.root.geometry("850x690")
+        self.root.minsize(760, 590)
         self.root.configure(bg="#141821")
 
         self.engine: Optional[Ko2ViRealtimeEngine] = None
+        self.loaded_preset: Optional[str] = None
+        self.loaded_threads: Optional[int] = None
         self.overlay: Optional[SubtitleOverlay] = None
         self.audio_q: Optional["queue.Queue[Optional[np.ndarray]]"] = None
         self.stop_ev: Optional[threading.Event] = None
         self.running = False
-        # Mỗi mục: ("window", pid, label) hoặc ("speaker", dev_index, label)
         self.sources: List[Tuple[str, int, str]] = []
+        self.preset_keys = ["v3_pro", "v3_balanced", "v2_lite"]
 
         self._build_ui()
         self._refresh_devices()
         self._check_models_on_startup()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _selected_preset(self) -> str:
+        idx = self.preset_combo.current()
+        return self.preset_keys[max(0, idx)]
 
     def _build_ui(self):
         style = ttk.Style()
@@ -58,14 +67,30 @@ class Ko2ViDesktopApp:
         style.configure("Header.TLabel", background="#141821", foreground="#FFFFFF", font=("Segoe UI", 14, "bold"))
         style.configure("Sub.TLabel", background="#141821", foreground="#96A4C2", font=("Segoe UI", 9))
 
-        top = ttk.Frame(self.root, padding=(16, 14, 16, 8))
+        top = ttk.Frame(self.root, padding=(16, 12, 16, 6))
         top.pack(fill="x")
-        ttk.Label(top, text="KO → VI Gaming Livestream Translator (Thuần CPU)", style="Header.TLabel").pack(anchor="w")
+        ttk.Label(top, text="KO → VI Gaming Livestream Translator V3 (Thuần CPU)", style="Header.TLabel").pack(anchor="w")
         ttk.Label(
             top,
-            text="SenseVoiceSmall INT8 + NLLB-600M Pruned-19k Fine-tuned Gaming (CT2 INT8) • Mở Twitch / YouTube / Chzzk / SOOP là dịch!",
+            text="Whisper-KO / SenseVoice + NLLB-1.3B v3 (chưng cất từ Hunyuan-MT-7B WMT25 #1) • Bắt riêng từng cửa sổ Windows",
             style="Sub.TLabel",
         ).pack(anchor="w", pady=(2, 0))
+
+        # --- Chọn cấu hình chất lượng (Preset V3-Pro / V3-Balanced / V2-Lite) ---
+        p_frame = ttk.Frame(self.root, padding=(16, 4))
+        p_frame.pack(fill="x")
+        ttk.Label(p_frame, text="Chế độ Model AI (tự động tải model tương ứng khi bấm Bắt đầu):").pack(anchor="w")
+        self.preset_var = tk.StringVar()
+        self.preset_combo = ttk.Combobox(
+            p_frame,
+            textvariable=self.preset_var,
+            state="readonly",
+            values=[PRESET_SPECS[k]["label"] for k in self.preset_keys],
+            width=76,
+        )
+        self.preset_combo.current(0)  # Mặc định V3-Pro
+        self.preset_combo.bind("<<ComboboxSelected>>", lambda _: self._check_models_on_startup())
+        self.preset_combo.pack(fill="x", pady=(3, 0))
 
         # --- Khung chọn cửa sổ phát tiếng hoặc loa hệ thống ---
         dev_frame = ttk.Frame(self.root, padding=(16, 6))
@@ -86,12 +111,12 @@ class Ko2ViDesktopApp:
             style="Sub.TLabel",
         ).pack(anchor="w", pady=(3, 0))
 
-        # --- Khung cấu hình CPU & Sub ---
-        cfg = ttk.Frame(self.root, padding=(16, 8))
+        # --- Khung cấu hình CPU, Sub & VAD ---
+        cfg = ttk.Frame(self.root, padding=(16, 6))
         cfg.pack(fill="x")
 
         ttk.Label(cfg, text="CPU Threads:").grid(row=0, column=0, sticky="w")
-        self.threads_var = tk.IntVar(value=min(4, os.cpu_count() or 4))
+        self.threads_var = tk.IntVar(value=min(6, max(4, (os.cpu_count() or 4) // 2)))
         tk.Spinbox(
             cfg, from_=1, to=max(2, os.cpu_count() or 8), textvariable=self.threads_var,
             width=5, bg="#1E2534", fg="#FFFFFF", insertbackground="#FFFFFF"
@@ -133,7 +158,6 @@ class Ko2ViDesktopApp:
             bg="#141821", fg="#E6ECF8", highlightthickness=0, troughcolor="#263044"
         ).grid(row=1, column=4, columnspan=2, sticky="w", pady=(4, 0))
 
-        # --- Tùy chỉnh độ nhạy nghe (VAD) & điểm ngắt dịch cả câu ---
         ttk.Label(cfg, text="Ngưỡng nghe VAD:").grid(row=2, column=0, sticky="w", pady=(8, 0))
         self.vad_thr_var = tk.DoubleVar(value=0.28)
         tk.Scale(
@@ -148,9 +172,9 @@ class Ko2ViDesktopApp:
             width=5, format="%.2f", bg="#1E2534", fg="#FFFFFF", insertbackground="#FFFFFF"
         ).grid(row=2, column=4, sticky="w", pady=(8, 0))
 
-        self.auto_gain_var = tk.BooleanVar(value=True)
+        self.auto_gain_var = tk.BooleanVar(value=False)  # Chuẩn hóa mượt sau VAD đã luôn bật; chỉ tích nếu loa hệ thống quá nhỏ
         tk.Checkbutton(
-            cfg, text="Tự kích âm khi loa nhỏ", variable=self.auto_gain_var,
+            cfg, text="Kích âm mượt (khi loa nhỏ)", variable=self.auto_gain_var,
             bg="#141821", fg="#E6ECF8", selectcolor="#1E2534",
             activebackground="#141821", activeforeground="#FFFFFF"
         ).grid(row=2, column=5, sticky="w", pady=(8, 0))
@@ -164,7 +188,7 @@ class Ko2ViDesktopApp:
 
         ttk.Label(
             cfg,
-            text="(VAD càng thấp = nghe càng nhạy kể cả tiếng nhỏ/BGM; nói liên thanh quá mốc Cắt tối đa sẽ tự dịch)",
+            text="(VAD càng thấp = nghe càng nhạy; nói liên thanh quá mốc Cắt tối đa sẽ tự dịch)",
             style="Sub.TLabel",
         ).grid(row=3, column=2, columnspan=4, sticky="w", padx=(8, 0), pady=(6, 0))
 
@@ -227,8 +251,7 @@ class Ko2ViDesktopApp:
     def _refresh_devices(self):
         self.sources = []
         names: List[str] = []
-        has_win_capture = find_proc_loopback_exe() is not None
-        if has_win_capture:
+        if find_proc_loopback_exe() is not None:
             try:
                 for pid, exe, title in list_audio_windows():
                     lbl = f"🪟 [{exe}] {title} (PID {pid})"
@@ -250,44 +273,53 @@ class Ko2ViDesktopApp:
             self.dev_combo.current(0)
 
     def _check_models_on_startup(self):
-        if not models_ready():
-            self._set_status("ℹ️ Chưa có model AI cục bộ — bấm Bắt đầu sẽ tự động tải (~592 MB) từ HuggingFace Hub.")
-            self._log(
-                f"ℹ️ Lần đầu chạy chưa có thư mục models/.\n"
-                f"   Bấm '▶ Bắt đầu dịch Livestream' ứng dụng sẽ tự tải model từ HuggingFace ({DEFAULT_HF_REPO})."
-            )
+        preset = self._selected_preset()
+        if not models_ready(preset):
+            self._set_status(f"ℹ️ Chế độ [{preset}] chưa có đủ model — bấm Bắt đầu sẽ tự tải từ HuggingFace ({DEFAULT_HF_REPO}).")
         else:
-            self._set_status("✅ Đã tìm thấy đầy đủ model PP1-v2 (SenseVoice + NLLB Gaming INT8 + Silero VAD ONNX).")
+            self._set_status(f"✅ Model cho chế độ [{preset}] đã sẵn sàng trên máy!")
 
     def _ensure_engine(self) -> bool:
-        if self.engine is not None:
+        preset = self._selected_preset()
+        threads = int(self.threads_var.get())
+        if self.engine is not None and self.loaded_preset == preset and self.loaded_threads == threads:
+            self.engine.set_beam(int(self.beam_var.get()))
             return True
-        if not models_ready():
-            self._log(f"⬇ Bắt đầu tải model AI PP1-v2 (~592 MB) từ HuggingFace: {DEFAULT_HF_REPO}")
+
+        if not models_ready(preset):
+            self._log(f"⬇ Bắt đầu tải model AI cho chế độ [{preset}] từ HuggingFace: {DEFAULT_HF_REPO}")
             try:
                 def _on_dl(msg: str, pct: float):
                     self._set_status(msg)
                     self.root.after(0, lambda p=pct: self.progress.configure(value=p))
 
-                download_models_from_hf(DEFAULT_HF_REPO, on_progress=_on_dl)
-                self._log("✅ Đã tải xong trọn bộ model AI vào thư mục models/!")
+                download_models_from_hf(DEFAULT_HF_REPO, preset=preset, on_progress=_on_dl)
+                self._log(f"✅ Đã tải xong model cho chế độ [{preset}]!")
             except Exception as e:
                 self._set_status(f"❌ Lỗi tải model từ HuggingFace: {e}")
-                self.root.after(0, lambda: messagebox.showerror("Lỗi tải model", str(e)))
+                self.root.after(0, lambda err=str(e): messagebox.showerror("Lỗi tải model", err))
                 return False
-        self._set_status("⏳ Đang nạp model AI vào RAM (chỉ mất ~2-3 giây)...")
-        self._log("⏳ Đang nạp SenseVoiceSmall INT8 + NLLB-600M Gaming INT8...")
+
+        if self.engine is not None:
+            self.engine = None
+            gc.collect()
+
+        self._set_status(f"⏳ Đang nạp model AI [{preset}] vào RAM...")
+        self._log(f"⏳ Đang nạp {PRESET_SPECS[preset]['label']}...")
         try:
             self.engine = Ko2ViRealtimeEngine(
-                num_threads=int(self.threads_var.get()),
+                preset=preset,
+                num_threads=threads,
                 mt_beam=int(self.beam_var.get()),
             )
-            self._set_status("✅ Nạp model xong! Đang chạy thuần CPU.")
-            self._log(f"✅ Sẵn sàng! Threads={self.engine.num_threads}, Beam={self.engine.mt.beam_size}")
+            self.loaded_preset = preset
+            self.loaded_threads = threads
+            self._set_status(f"✅ Nạp xong [{preset}]! Đang chạy thuần CPU ({threads} threads).")
+            self._log(f"✅ Sẵn sàng! Preset={preset}, ASR={self.engine.asr_backend}, Threads={threads}, Beam={self.engine.mt.beam_size}")
             return True
         except Exception as e:
             self._set_status(f"❌ Lỗi nạp model: {e}")
-            self.root.after(0, lambda: messagebox.showerror("Lỗi nạp model", str(e)))
+            self.root.after(0, lambda err=str(e): messagebox.showerror("Lỗi nạp model", err))
             return False
 
     def _on_beam_change(self):
@@ -314,7 +346,7 @@ class Ko2ViDesktopApp:
             return
         sel = self.dev_combo.current()
         src_kind, src_id, src_label = self.sources[max(0, sel)]
-        self.btn_start.configure(state="disabled", text="⏳ Đang khởi động...")
+        self.btn_start.configure(state="disabled", text="⏳ Đang tải/nạp model...")
 
         def _boot():
             if not self._ensure_engine():
@@ -349,28 +381,14 @@ class Ko2ViDesktopApp:
             try:
                 if src_kind == "window":
                     stream_from_window_pid(
-                        src_id,
-                        src_label,
-                        self.audio_q,
-                        self.stop_ev,
-                        self.engine.vad_model_path,
-                        self._set_status,
-                        vad_thr,
-                        min_sil,
-                        max_sp,
-                        use_gain,
+                        src_id, src_label, self.audio_q, self.stop_ev,
+                        self.engine.vad_model_path, self._set_status,
+                        vad_thr, min_sil, max_sp, use_gain,
                     )
                 else:
                     stream_from_loopback(
-                        self.audio_q,
-                        self.stop_ev,
-                        self.engine.vad_model_path,
-                        src_id,
-                        self._set_status,
-                        vad_thr,
-                        min_sil,
-                        max_sp,
-                        use_gain,
+                        self.audio_q, self.stop_ev, self.engine.vad_model_path,
+                        src_id, self._set_status, vad_thr, min_sil, max_sp, use_gain,
                     )
             except Exception as e:
                 self._log(f"❌ Lỗi bắt âm thanh: {e}")
@@ -418,10 +436,7 @@ class Ko2ViDesktopApp:
                     return
                 self._set_status(f"⏳ Đang dịch file {os.path.basename(fp)}...")
                 translate_file(
-                    fp,
-                    self.engine,
-                    srt_out,
-                    on_progress=self._log,
+                    fp, self.engine, srt_out, on_progress=self._log,
                     vad_threshold=float(self.vad_thr_var.get()),
                     min_silence_s=float(self.min_sil_var.get()),
                     max_speech_s=float(self.max_sp_var.get()),
@@ -430,7 +445,7 @@ class Ko2ViDesktopApp:
                 self.root.after(0, lambda: messagebox.showinfo("Hoàn tất", f"Đã xuất phụ đề tiếng Việt:\n{srt_out}"))
             except Exception as e:
                 self._log(f"❌ Lỗi dịch file: {e}")
-                self.root.after(0, lambda: messagebox.showerror("Lỗi dịch file", str(e)))
+                self.root.after(0, lambda err=str(e): messagebox.showerror("Lỗi dịch file", err))
             finally:
                 self.root.after(0, lambda: self.btn_file.configure(state="normal"))
 

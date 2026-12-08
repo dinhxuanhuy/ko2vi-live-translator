@@ -1,8 +1,12 @@
 """
-Core PP1 CPU Realtime Engine — Zero-PyTorch / Zero-Transformers (siêu nhẹ cho đóng gói .exe):
-- ASR: SenseVoiceSmall INT8 (sherpa-onnx, non-autoregressive, RTF CPU ~0.05-0.07)
+Core KO2VI CPU Realtime Engine (V3 — Zero-PyTorch / Zero-Transformers):
+- ASR:
+    + whisper_ko  : SungBeom/whisper-small-ko CT2 INT8 (~252 MB, fine-tuned AI Hub Korean, chính xác nhất)
+    + sensevoice  : SenseVoiceSmall INT8 (sherpa-onnx, ~239 MB, siêu nhanh cho laptop yếu)
 - VAD: Silero VAD ONNX qua sherpa-onnx (0.64 MB, không cần PyTorch!)
-- MT : NLLB-600M Pruned-19k + Fine-tuned Gaming (CTranslate2 INT8 + SentencePiece, không cần transformers!)
+- MT :
+    + nllb13b_v3  : NLLB-1.3B Pruned-19k chưng cất từ Hunyuan-MT-7B (CT2 INT8, ~1.14 GB, chất lượng cao nhất)
+    + nllb600m_v2 : NLLB-600M Pruned-19k (CT2 INT8, ~381 MB, siêu nhẹ RAM)
 """
 import glob
 import os
@@ -10,7 +14,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import ctranslate2
 import numpy as np
@@ -28,6 +32,24 @@ TAG_RE = re.compile(r"<\|[^|]+\|>")
 LANG_CODE_RE = re.compile(r"^[a-z]{3}_[A-Z][a-z]{3}$")
 SPECIAL_TOKENS = {"<s>", "</s>", "<pad>", "<unk>", "<mask>"}
 
+PRESET_SPECS: Dict[str, dict] = {
+    "v3_pro": {
+        "label": "🏆 V3-Pro: Whisper-KO + NLLB-1.3B v3 (Chính xác nhất — PC / Laptop cắm sạc)",
+        "asr_backend": "whisper_ko",
+        "mt_key": "nllb13b_v3",
+    },
+    "v3_balanced": {
+        "label": "⚡ V3-Balanced: SenseVoice + NLLB-1.3B v3 (Nhanh + Dịch mượt — R5 5000U)",
+        "asr_backend": "sensevoice",
+        "mt_key": "nllb13b_v3",
+    },
+    "v2_lite": {
+        "label": "🪶 V2-Lite: SenseVoice + NLLB-600M v2 (Siêu nhẹ RAM < 1.5 GB)",
+        "asr_backend": "sensevoice",
+        "mt_key": "nllb600m_v2",
+    },
+}
+
 
 def get_app_dir() -> str:
     """Trả về thư mục gốc chứa app (tương thích cả chạy Python thường lẫn PyInstaller .exe)."""
@@ -36,12 +58,20 @@ def get_app_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def default_model_paths() -> Tuple[str, str, str]:
+def all_model_paths() -> Dict[str, str]:
     base = os.path.join(get_app_dir(), "models")
-    mt_dir = os.path.join(base, "nllb600m-ko2vi-gaming-ct2-int8")
-    sv_dir = os.path.join(base, "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17")
-    vad_path = os.path.join(base, "silero_vad.onnx")
-    return mt_dir, sv_dir, vad_path
+    return {
+        "nllb600m_v2": os.path.join(base, "nllb600m-ko2vi-gaming-ct2-int8"),
+        "nllb13b_v3": os.path.join(base, "nllb13b-v3-gaming-ct2-int8"),
+        "sensevoice": os.path.join(base, "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"),
+        "whisper_ko": os.path.join(base, "whisper-small-ko-ct2-int8"),
+        "vad": os.path.join(base, "silero_vad.onnx"),
+    }
+
+
+def default_model_paths() -> Tuple[str, str, str]:
+    p = all_model_paths()
+    return p["nllb600m_v2"], p["sensevoice"], p["vad"]
 
 
 def resample_to_16k(audio: np.ndarray, orig_sr: int) -> np.ndarray:
@@ -49,7 +79,6 @@ def resample_to_16k(audio: np.ndarray, orig_sr: int) -> np.ndarray:
     x = np.asarray(audio, dtype=np.float32)
     if orig_sr == 16000 or len(x) == 0:
         return x
-    # Lọc thông thấp nhẹ chống aliasing trước khi decimate
     ratio = orig_sr / 16000.0
     if ratio > 1.05:
         k_size = max(3, int(round(ratio * 2)) | 1)
@@ -64,6 +93,43 @@ def resample_to_16k(audio: np.ndarray, orig_sr: int) -> np.ndarray:
     xp = np.linspace(0.0, 1.0, len(x), endpoint=False)
     xq = np.linspace(0.0, 1.0, n_out, endpoint=False)
     return np.interp(xq, xp, x).astype(np.float32)
+
+
+class SmoothAutoGain:
+    """
+    AGC mượt theo thời gian (EMA chậm ~2-3 giây) tránh pumping/giật sóng ở từng khung 64ms
+    gây lặp âm hoặc đánh lừa Silero VAD.
+    """
+
+    def __init__(self, target_rms: float = 0.08, max_gain: float = 4.0, alpha: float = 0.03):
+        self.target_rms = target_rms
+        self.max_gain = max_gain
+        self.alpha = alpha
+        self.gain = 1.0
+
+    def process(self, audio: np.ndarray) -> np.ndarray:
+        x = np.asarray(audio, dtype=np.float32)
+        if len(x) == 0:
+            return x
+        rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
+        if rms > 0.004:  # Chỉ cập nhật gain khi thực sự có âm thanh (không bám theo im lặng)
+            desired = min(self.max_gain, max(1.0, self.target_rms / rms))
+            self.gain = (1.0 - self.alpha) * self.gain + self.alpha * desired
+        if self.gain <= 1.02:
+            return x
+        return np.clip(x * self.gain, -1.0, 1.0).astype(np.float32)
+
+
+def normalize_utterance(audio: np.ndarray, target_rms: float = 0.09, max_gain: float = 5.0) -> np.ndarray:
+    """Chuẩn hóa âm lượng đồng đều trên TOÀN BỘ 1 câu sau khi VAD đã cắt xong (không làm méo VAD)."""
+    x = np.asarray(audio, dtype=np.float32)
+    if len(x) == 0:
+        return x
+    rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
+    if rms < 0.002 or rms >= target_rms:
+        return x
+    gain = min(max_gain, target_rms / rms)
+    return np.clip(x * gain, -1.0, 1.0).astype(np.float32)
 
 
 @dataclass
@@ -102,14 +168,19 @@ class SenseVoiceASR:
 
 
 class FasterWhisperASR:
-    """Tùy chọn nâng cao (cần cài thêm faster-whisper nếu dùng CPU 8+ nhân)."""
+    """SungBeom/whisper-small-ko CT2 INT8 (~252 MB) — chính xác vượt trội cho tiếng Hàn vlog/game."""
 
-    def __init__(self, model_size: str = "small", num_threads: int = 4, beam_size: int = 1):
+    def __init__(self, model_dir_or_size: str = "small", num_threads: int = 4, beam_size: int = 1):
         from faster_whisper import WhisperModel
 
         self.beam_size = beam_size
+        local_only = os.path.isdir(model_dir_or_size)
         self.mdl = WhisperModel(
-            model_size, device="cpu", compute_type="int8", cpu_threads=num_threads
+            model_dir_or_size,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=num_threads,
+            local_files_only=local_only,
         )
 
     def transcribe(self, audio_16k: np.ndarray) -> Tuple[str, str, float]:
@@ -128,14 +199,14 @@ class FasterWhisperASR:
         )
         seg_list = list(segs)
         ns = float(np.mean([s.no_speech_prob for s in seg_list])) if seg_list else 1.0
-        if ns > 0.75:
+        if ns > 0.78:
             return "", "<|NoSpeech|>", (time.perf_counter() - t0) * 1000.0
         text = " ".join(s.text.strip() for s in seg_list).strip()
         return text, "<|Speech|>", (time.perf_counter() - t0) * 1000.0
 
 
 class NllbCT2Translator:
-    """NLLB-600M Pruned-19k CTranslate2 INT8 dùng trực tiếp SentencePiece (không cần transformers)."""
+    """NLLB Pruned-19k (600M hoặc 1.3B) CTranslate2 INT8 dùng trực tiếp SentencePiece (không cần transformers)."""
 
     def __init__(self, ct2_dir: str, num_threads: int = 4, beam_size: int = 1):
         if not os.path.exists(os.path.join(ct2_dir, "model.bin")):
@@ -172,18 +243,6 @@ class NllbCT2Translator:
         ]
         vi = self.sp.decode(clean_pieces).strip()
         return vi, (time.perf_counter() - t0) * 1000.0
-
-
-def soft_auto_gain(audio: np.ndarray, target_rms: float = 0.08, max_gain: float = 5.0) -> np.ndarray:
-    """Khuếch đại nhẹ khi âm lượng loa Windows để nhỏ (20-40%), không khuếch đại nhiễu nền tĩnh."""
-    x = np.asarray(audio, dtype=np.float32)
-    if len(x) == 0:
-        return x
-    rms = float(np.sqrt(np.mean(x * x)) + 1e-8)
-    if rms < 0.002 or rms >= target_rms:
-        return x
-    gain = min(max_gain, target_rms / rms)
-    return np.clip(x * gain, -1.0, 1.0).astype(np.float32)
 
 
 class SileroOnnxVAD:
@@ -230,25 +289,30 @@ class SileroOnnxVAD:
 class Ko2ViRealtimeEngine:
     def __init__(
         self,
+        preset: str = "v3_pro",
         mt_dir: Optional[str] = None,
-        asr_backend: str = "sensevoice",
+        asr_backend: Optional[str] = None,
         sensevoice_dir: Optional[str] = None,
+        whisper_dir: Optional[str] = None,
         vad_model_path: Optional[str] = None,
-        whisper_size: str = "small",
         num_threads: Optional[int] = None,
         mt_beam: int = 1,
     ):
-        def_mt, def_sv, def_vad = default_model_paths()
-        self.mt_dir = mt_dir or def_mt
-        self.sensevoice_dir = sensevoice_dir or def_sv
-        self.vad_model_path = vad_model_path or def_vad
+        spec = PRESET_SPECS.get(preset, PRESET_SPECS["v3_pro"])
+        paths = all_model_paths()
+        self.preset = preset
+        self.asr_backend = asr_backend or spec["asr_backend"]
+        self.mt_dir = mt_dir or paths[spec["mt_key"]]
+        self.sensevoice_dir = sensevoice_dir or paths["sensevoice"]
+        self.whisper_dir = whisper_dir or paths["whisper_ko"]
+        self.vad_model_path = vad_model_path or paths["vad"]
         self.num_threads = num_threads or min(4, os.cpu_count() or 4)
 
-        if asr_backend == "sensevoice":
+        if self.asr_backend == "sensevoice":
             self.asr = SenseVoiceASR(self.sensevoice_dir, num_threads=self.num_threads)
         else:
             self.asr = FasterWhisperASR(
-                model_size=whisper_size, num_threads=self.num_threads, beam_size=1
+                model_dir_or_size=self.whisper_dir, num_threads=self.num_threads, beam_size=1
             )
         self.mt = NllbCT2Translator(
             self.mt_dir, num_threads=self.num_threads, beam_size=mt_beam
@@ -258,11 +322,13 @@ class Ko2ViRealtimeEngine:
         self.mt.beam_size = max(1, int(beam))
 
     def process_chunk(self, audio_16k: np.ndarray) -> TranslationResult:
-        ko_raw, event, asr_ms = self.asr.transcribe(audio_16k)
+        # Chuẩn hóa âm lượng đồng đều trên toàn câu sau VAD (không gây pumping 64ms!)
+        norm_audio = normalize_utterance(audio_16k)
+        ko_raw, event, asr_ms = self.asr.transcribe(norm_audio)
         if is_non_speech(event, ko_raw):
             return TranslationResult(ko_raw, "", "", event, asr_ms, 0.0)
         ko_clean = apply_pre_mt(ko_raw)
-        if not ko_clean:
+        if not ko_clean or is_non_speech(event, ko_clean):
             return TranslationResult(ko_raw, "", "", event, asr_ms, 0.0)
         vi_raw, mt_ms = self.mt.translate(ko_clean)
         vi = apply_post_mt(vi_raw)
@@ -278,8 +344,7 @@ def split_vad_sov(
     max_speech_s: float = 8.0,
 ) -> List[Tuple[float, float, np.ndarray]]:
     """Tách đoạn thoại bằng Silero VAD ONNX + gom đoạn ngắn chống cắt cụt câu SOV tiếng Hàn."""
-    _, _, def_vad = default_model_paths()
-    vp = vad_model_path or def_vad
+    vp = vad_model_path or all_model_paths()["vad"]
     cfg = sherpa_onnx.VadModelConfig()
     cfg.silero_vad.model = vp
     cfg.silero_vad.threshold = threshold
